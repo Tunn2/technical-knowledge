@@ -4,6 +4,8 @@ Personal technical knowledge base.
 
 ## Networking
 
+- gRPC — [EN](networking/grpc/en.md) · [VI](networking/grpc/vi.md) — RPC framework: `.proto` contracts, Protobuf payloads, HTTP/2 transport
+
 ## Backend
 
 ## Database
