@@ -8,6 +8,8 @@ Personal technical knowledge base.
 
 ## Backend
 
+- GraphQL — [EN](backend/graphql/en.md) · [VI](backend/graphql/vi.md) — API query language: typed schema, client-shaped queries, per-field resolvers
+
 ## Database
 
 - Indexes — [EN](database/indexes/en.md) · [VI](database/indexes/vi.md) — B+tree lookups: sorted keys → row locations, leftmost-prefix rule, write cost
