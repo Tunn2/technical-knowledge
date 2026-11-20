@@ -20,6 +20,8 @@ Personal technical knowledge base.
 
 ## Runtime
 
+- Event Loop — [EN](runtime/event-loop/en.md) · [VI](runtime/event-loop/vi.md) — Node.js/libuv: one JS thread, OS readiness polling, phases + microtasks, don't block it
+
 ## Distributed Systems
 
 - Idempotency — [EN](distributed-systems/idempotency/en.md) · [VI](distributed-systems/idempotency/vi.md) — same effect on 1 or N calls: retries are inevitable, idempotency keys make them safe
