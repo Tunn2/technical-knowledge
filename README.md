@@ -22,6 +22,8 @@ Personal technical knowledge base.
 
 ## Distributed Systems
 
+- Idempotency — [EN](distributed-systems/idempotency/en.md) · [VI](distributed-systems/idempotency/vi.md) — same effect on 1 or N calls: retries are inevitable, idempotency keys make them safe
+
 ## System Design
 
 ## Infrastructure
