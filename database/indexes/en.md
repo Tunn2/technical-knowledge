@@ -9,7 +9,8 @@ Related topics:
 N+1 query problem (`../n-plus-one/`, planned) ·
 Query planner / EXPLAIN (`../query-planning/`, planned) ·
 Database transactions & MVCC (`../transactions/`, planned) ·
-[GraphQL](../../backend/graphql/en.md) (resolvers are a common source of unindexed lookups)
+[GraphQL](../../backend/graphql/en.md) (resolvers are a common source of unindexed lookups) ·
+[Connection Pooling](../connection-pooling/en.md) (faster queries hold pooled connections for less time)
 
 ---
 

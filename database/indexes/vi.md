@@ -9,7 +9,8 @@ Chủ đề liên quan:
 N+1 query problem (`../n-plus-one/`, dự kiến) ·
 Query planner / EXPLAIN (`../query-planning/`, dự kiến) ·
 Database transaction & MVCC (`../transactions/`, dự kiến) ·
-[GraphQL](../../backend/graphql/vi.md) (resolver là nguồn phổ biến của các lookup không có index)
+[GraphQL](../../backend/graphql/vi.md) (resolver là nguồn phổ biến của các lookup không có index) ·
+[Connection Pooling](../connection-pooling/vi.md) (query nhanh hơn thì giữ connection trong pool ngắn hơn)
 
 ---
 
