@@ -32,3 +32,5 @@ Personal technical knowledge base.
 ## Infrastructure
 
 ## Security
+
+- Password Hashing — [EN](security/password-hashing/en.md) · [VI](security/password-hashing/vi.md) — slow salted one-way hash (Argon2id/bcrypt): makes offline cracking after a DB leak expensive
