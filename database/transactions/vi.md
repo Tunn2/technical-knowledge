@@ -410,6 +410,279 @@ Nhớ ba câu này:
 3. **Transaction sống trên một connection trong một database — mọi thứ bên
    ngoài (HTTP, queue, email) không được rollback.**
 
+## 12. Bài tập thực hành
+
+Mục tiêu: tận mắt thấy atomicity và isolation, tự tái hiện bug lost update,
+rồi sửa nó theo ba cách. Thời gian: khoảng 1–2 giờ.
+
+### Setup
+
+```bash
+# dùng port 5433 trên máy để không đụng Postgres local đang chạy ở 5432
+docker run --name tx-lab -e POSTGRES_PASSWORD=postgres -p 5433:5432 -d postgres:17
+
+# mở hai terminal, mỗi cái một phiên psql — gọi là T1 và T2
+docker exec -it tx-lab psql -U postgres
+```
+
+```sql
+CREATE TABLE accounts (
+  id      int PRIMARY KEY,
+  name    text NOT NULL,
+  balance int  NOT NULL CHECK (balance >= 0)
+);
+INSERT INTO accounts VALUES (1, 'alice', 100), (2, 'bob', 50);
+
+CREATE TABLE products (
+  id      int PRIMARY KEY,
+  stock   int NOT NULL,
+  version int NOT NULL DEFAULT 0
+);
+INSERT INTO products VALUES (1, 100, 0);
+```
+
+### Bài 1 — Quan sát atomicity (dễ)
+
+Ở T1, chuyển **150** từ Alice sang Bob, cộng tiền cho Bob *trước*:
+
+```sql
+BEGIN;
+UPDATE accounts SET balance = balance + 150 WHERE id = 2;  -- Bob
+UPDATE accounts SET balance = balance - 150 WHERE id = 1;  -- Alice
+SELECT * FROM accounts;
+COMMIT;
+SELECT * FROM accounts;
+```
+
+Đoán trước khi chạy: statement nào lỗi, câu `SELECT` bên trong transaction
+in ra gì, `COMMIT` in ra gì, và cuối cùng Bob còn bao nhiêu tiền?
+
+<details><summary>Kết quả mong đợi</summary>
+
+- Câu update Alice lỗi: `new row for relation "accounts" violates check constraint`.
+- Câu `SELECT` lỗi với `current transaction is aborted, commands ignored until end of transaction block`.
+- `COMMIT` in ra **`ROLLBACK`**, vì PostgreSQL không commit một transaction đã bị abort.
+- Bob vẫn là 50. Khoản +150 của Bob bị rollback cùng với mọi thứ khác.
+
+</details>
+
+### Bài 2 — Quan sát isolation level (dễ)
+
+Reset trước: `UPDATE accounts SET balance = 100 WHERE id = 1;`
+
+**2a. Không có dirty read.**
+
+| Bước | T1                                           | T2                                                   |
+|------|----------------------------------------------|------------------------------------------------------|
+| 1    |                                              | `BEGIN; UPDATE accounts SET balance = 999 WHERE id = 1;` |
+| 2    | `SELECT balance FROM accounts WHERE id = 1;` |                                                      |
+| 3    |                                              | `ROLLBACK;`                                          |
+
+**2b. Read Committed cho phép non-repeatable read.**
+
+| Bước | T1                                                  | T2                                                 |
+|------|-----------------------------------------------------|----------------------------------------------------|
+| 1    | `BEGIN;` `SELECT balance FROM accounts WHERE id = 1;` |                                                    |
+| 2    |                                                     | `UPDATE accounts SET balance = 200 WHERE id = 1;`  |
+| 3    | `SELECT balance FROM accounts WHERE id = 1;` `COMMIT;` |                                                  |
+
+**2c.** Làm lại 2b, nhưng T1 bắt đầu bằng
+`BEGIN ISOLATION LEVEL REPEATABLE READ;` và T2 đổi balance thành 300.
+
+<details><summary>Kết quả mong đợi</summary>
+
+- 2a: T1 thấy 100, không phải 999, vì thay đổi của T2 chưa commit.
+- 2b: T1 thấy 100 rồi **200** trong cùng một transaction, vì mỗi statement lấy một snapshot mới.
+- 2c: T1 thấy 200 cả hai lần. Snapshot được lấy ở **statement đầu tiên** (không phải lúc `BEGIN`) và giữ nguyên cho cả transaction. Sau khi T1 commit, một câu `SELECT` mới sẽ thấy 300.
+
+</details>
+
+### Bài 3 — Làm hỏng nó: tái hiện lost update (trung bình)
+
+```bash
+mkdir tx-lab && cd tx-lab && npm init -y && npm i pg
+```
+
+`lost-update.js`:
+
+```js
+const { Pool } = require('pg');
+const pool = new Pool({
+  connectionString: 'postgres://postgres:postgres@localhost:5433/postgres',
+  max: 20,
+});
+
+// ❌ read-modify-write ngây thơ
+async function buy(productId) {
+  const { rows } = await pool.query('SELECT stock FROM products WHERE id = $1', [productId]);
+  const stock = rows[0].stock;
+  if (stock < 1) return false;
+  await pool.query('UPDATE products SET stock = $1 WHERE id = $2', [stock - 1, productId]);
+  return true;
+}
+
+async function main() {
+  await pool.query('UPDATE products SET stock = 100, version = 0 WHERE id = 1');
+  const results = await Promise.allSettled(Array.from({ length: 50 }, () => buy(1)));
+  const sold = results.filter((r) => r.status === 'fulfilled' && r.value).length;
+  const failed = results.filter((r) => r.status === 'rejected').length;
+  const { rows } = await pool.query('SELECT stock FROM products WHERE id = 1');
+  console.log({ sold, failed, finalStock: rows[0].stock, expected: 100 - sold });
+  await pool.end();
+}
+main();
+```
+
+Chạy `node lost-update.js`. Bạn sẽ thấy `finalStock` **cao hơn nhiều** so với
+`expected`, nghĩa là shop đã bán những món hàng mà không trừ kho. Nếu tình
+cờ hai số khớp nhau, hãy tăng 50 lên 200.
+
+Sau đó tự giải thích bằng lời của bạn timeline nào đã gây ra kết quả này.
+
+### Bài 4 — "Thêm transaction là xong" (trung bình)
+
+Sửa `buy()` để checkout một client, bọc đúng câu SELECT và UPDATE đó trong
+`BEGIN` / `COMMIT`, và gọi `ROLLBACK` khi lỗi (dùng pattern ở 6.2). Chạy lại.
+
+1. Đã hết bug chưa? Tại sao?
+2. Đổi `BEGIN` thành `BEGIN ISOLATION LEVEL REPEATABLE READ` rồi chạy lại. Lúc này `failed` và `finalStock` cho thấy gì? Mã lỗi là gì?
+
+<details><summary>Kết quả mong đợi</summary>
+
+1. Chưa hết. Ở Read Committed, mọi request vẫn đọc ra 100 (hoặc một giá trị cũ khác) rồi ghi một con số tuyệt đối. Bản thân transaction không ngăn được hai request đọc cùng một giá trị.
+2. Lúc này `finalStock === expected`, nhưng nhiều request fail với `could not serialize access due to concurrent update` (SQLSTATE `40001`). Tính đúng đắn đã chuyển thành lỗi, nên bạn cần vòng retry (xem 6.3).
+
+</details>
+
+### Bài 5 — Sửa theo ba cách (trung bình)
+
+Viết `buyAtomic`, `buyForUpdate` và `buyOptimistic` (cách cuối dùng cột
+`version` và retry khi `rowCount === 0`). Chạy từng cách với 50 người mua đồng
+thời, rồi với 150 người.
+
+Với mỗi cách, kiểm tra rằng:
+
+- `finalStock === 100 - sold`
+- với 150 người mua, `sold === 100` và stock không bao giờ xuống dưới 0
+
+Sau đó so sánh: cách nào tốn ít round trip nhất, và cách nào bắt các request
+khác phải chờ?
+
+<details><summary>Lời giải</summary>
+
+```js
+async function buyAtomic(id) {
+  const r = await pool.query(
+    'UPDATE products SET stock = stock - 1 WHERE id = $1 AND stock >= 1', [id]);
+  return r.rowCount === 1;
+}
+
+async function buyForUpdate(id) {
+  const c = await pool.connect();
+  try {
+    await c.query('BEGIN');
+    const { rows } = await c.query('SELECT stock FROM products WHERE id = $1 FOR UPDATE', [id]);
+    if (rows[0].stock < 1) { await c.query('ROLLBACK'); return false; }
+    await c.query('UPDATE products SET stock = stock - 1 WHERE id = $1', [id]);
+    await c.query('COMMIT');
+    return true;
+  } catch (e) {
+    await c.query('ROLLBACK');
+    throw e;
+  } finally {
+    c.release();
+  }
+}
+
+async function buyOptimistic(id) {
+  for (;;) {
+    const { rows } = await pool.query('SELECT stock, version FROM products WHERE id = $1', [id]);
+    const { stock, version } = rows[0];
+    if (stock < 1) return false;
+    const r = await pool.query(
+      'UPDATE products SET stock = $1, version = version + 1 WHERE id = $2 AND version = $3',
+      [stock - 1, id, version]);
+    if (r.rowCount === 1) return true;   // người khác thắng; đọc lại và retry
+  }
+}
+```
+
+- **Atomic**: 1 round trip, không cần logic ở app. Các update đồng thời vẫn xếp hàng chờ row lock, nhưng mỗi lock chỉ giữ trong thời gian một statement. Dùng cách này khi quy tắc gói gọn được trong `WHERE`.
+- **FOR UPDATE**: 4–5 round trip, row lock bị giữ suốt transaction nên người mua khác phải chờ. Dùng khi cần chạy logic ở app giữa lúc đọc và lúc ghi.
+- **Optimistic**: không ai phải chờ, nhưng khi tranh chấp mạnh trên một row "nóng" thì tốn rất nhiều lần retry vô ích. Phù hợp nhất khi xung đột hiếm, ví dụ hai người cùng sửa một tài liệu.
+
+</details>
+
+### Bài 6 — Deadlock (trung bình)
+
+| Bước | T1                                                          | T2                                                          |
+|------|-------------------------------------------------------------|-------------------------------------------------------------|
+| 1    | `BEGIN; UPDATE accounts SET balance = balance - 1 WHERE id = 1;` |                                                        |
+| 2    |                                                             | `BEGIN; UPDATE accounts SET balance = balance - 1 WHERE id = 2;` |
+| 3    | `UPDATE accounts SET balance = balance + 1 WHERE id = 2;`   |                                                             |
+| 4    |                                                             | `UPDATE accounts SET balance = balance + 1 WHERE id = 1;`   |
+
+Chuyện gì xảy ra ở bước 3 và bước 4? Bạn sẽ sửa code của hàm
+`transfer(from, to)` thế nào để chuyện này không bao giờ xảy ra?
+
+<details><summary>Kết quả mong đợi</summary>
+
+- Bước 3: T1 bị chặn, chờ lock của T2 trên row 2.
+- Bước 4: sau khoảng 1 giây (`deadlock_timeout`), một phiên nhận `ERROR: deadlock detected` (SQLSTATE `40P01`) và transaction của nó bị abort. Phiên còn lại chạy tiếp.
+- Cách sửa: luôn lock/update row theo một thứ tự nhất quán, ví dụ `ORDER BY id`, bất kể chiều chuyển tiền. Đồng thời retry khi gặp `40P01`.
+
+</details>
+
+### Bài 7 — Nâng cao: write skew (khó)
+
+```sql
+CREATE TABLE doctors (name text PRIMARY KEY, on_call bool NOT NULL);
+INSERT INTO doctors VALUES ('alice', true), ('bob', true);
+```
+
+Quy tắc là phải luôn có ít nhất một bác sĩ trực. Mỗi bác sĩ chạy logic:
+"nếu đang có hơn một người trực thì tôi được nghỉ."
+
+| Bước | T1 (alice)                                                     | T2 (bob)                                                     |
+|------|----------------------------------------------------------------|--------------------------------------------------------------|
+| 1    | `BEGIN ISOLATION LEVEL REPEATABLE READ;` `SELECT count(*) FROM doctors WHERE on_call;` |                          |
+| 2    |                                                                | `BEGIN` + `SELECT` giống hệt                                 |
+| 3    | `UPDATE doctors SET on_call = false WHERE name = 'alice';`     |                                                              |
+| 4    |                                                                | `UPDATE doctors SET on_call = false WHERE name = 'bob';`     |
+| 5    | `COMMIT;`                                                      | `COMMIT;`                                                    |
+
+1. Sau đó còn bao nhiêu bác sĩ trực? Vì sao Repeatable Read không chặn được?
+2. Reset rồi làm lại với `SERIALIZABLE`. Chuyện gì xảy ra?
+3. Tìm một cách sửa chạy đúng ngay cả ở Read Committed.
+
+<details><summary>Kết quả mong đợi</summary>
+
+1. Không còn ai. Mỗi transaction update một row **khác nhau**, nên không có xung đột write-write nào để phát hiện. Mỗi bên quyết định dựa trên một snapshot đã cũ. Đó chính là write skew.
+2. Một transaction fail với `could not serialize access due to read/write dependencies among transactions` (SQLSTATE `40001`), ở câu `UPDATE` hoặc lúc `COMMIT`. Khi retry, câu kiểm tra sẽ thấy count = 1, nên bác sĩ đó tiếp tục trực.
+3. Lock các row mà quyết định dựa vào: `SELECT ... FROM doctors WHERE on_call FOR UPDATE;`. Transaction thứ hai sẽ phải chờ, và vì query được đánh giá lại trên các row mới nhất đã commit, nó chỉ thấy 1 bác sĩ đang trực.
+
+</details>
+
+### Tự kiểm tra hiểu biết
+
+1. Vì sao bọc `BEGIN`/`COMMIT` quanh read-modify-write không sửa được lost update ở Read Committed?
+2. Hai request cùng chạy `UPDATE products SET stock = stock - 1 WHERE id = 1 AND stock >= 1` khi stock = 1. Mô tả từng bước PostgreSQL xử lý request thứ hai.
+3. Code của bạn chạy `BEGIN`, gọi Stripe trừ tiền thẻ, rồi câu `INSERT INTO orders` lỗi và rollback. Hệ thống đang ở trạng thái nào? Bạn sẽ thiết kế lại ra sao?
+4. Vì sao một transaction bị bỏ mở hàng giờ trong PostgreSQL có thể làm các table khác chậm đi?
+5. Vì sao `await pool.query('BEGIN')` rồi gọi tiếp các `pool.query(...)` khác là bug?
+6. Khi nào bạn *không* nên dùng `SERIALIZABLE` ở mọi nơi?
+
+<details><summary>Đáp án</summary>
+
+1. Read Committed chỉ đảm bảo bạn đọc dữ liệu đã commit. Nó không ngăn hai transaction cùng đọc một giá trị đã commit rồi cùng ghi một kết quả tuyệt đối dựa trên giá trị đó. Trong pattern này không có gì xung đột cả.
+2. `UPDATE` thứ hai bị chặn bởi row lock. Khi cái thứ nhất commit, PostgreSQL đọc lại version **mới nhất** của row (stock = 0) và kiểm tra lại `WHERE`. Điều kiện không còn khớp nên `rowCount = 0`.
+3. Khách đã bị trừ tiền nhưng không có order. Database không rollback được một HTTP call. Thay vào đó, hãy tạo order `pending` trong một transaction, gọi Stripe kèm idempotency key, rồi đánh dấu order đã thanh toán trong một transaction khác (hoặc dùng outbox / job đối soát). Không bao giờ giữ transaction mở trong lúc gọi network.
+4. `VACUUM` không thể xoá những row version cũ mà snapshot của transaction đó có thể còn cần. Điều này kìm việc dọn dẹp trên toàn database, nên table và index bị bloat. Transaction đó cũng giữ row lock và connection trong pool suốt thời gian mở.
+5. Pool có thể đưa cho mỗi lần gọi `query()` một connection khác nhau. `BEGIN` mở transaction trên connection A, các câu `UPDATE` chạy autocommit trên B và C, còn `COMMIT` rơi vào một connection nào đó khác. Hãy dùng `pool.connect()` và chạy mọi thứ trên đúng client đó.
+6. Khi tranh chấp ghi cao, bạn sẽ gặp rất nhiều lỗi abort `40001`. Mọi luồng ghi đều phải có retry, throughput và latency đều tệ đi. Một cách sửa có chủ đích, như atomic update hay `FOR UPDATE` đúng row, thường đơn giản và nhanh hơn.
+
+</details>
+
 ## Tài liệu tham khảo
 
 - PostgreSQL — Transactions tutorial: https://www.postgresql.org/docs/current/tutorial-transactions.html

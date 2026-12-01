@@ -415,6 +415,281 @@ Remember these three sentences:
 3. **A transaction lives on one connection in one database — anything
    outside it (HTTP, queues, email) is not rolled back.**
 
+## 12. Practice assignment
+
+Goal: see atomicity and isolation with your own eyes, reproduce the lost
+update bug, and fix it three ways. Time: ~1–2 hours.
+
+### Setup
+
+```bash
+# host port 5433 so it does not clash with a local Postgres on 5432
+docker run --name tx-lab -e POSTGRES_PASSWORD=postgres -p 5433:5432 -d postgres:17
+
+# open two terminals, each with a psql session — call them T1 and T2
+docker exec -it tx-lab psql -U postgres
+```
+
+```sql
+CREATE TABLE accounts (
+  id      int PRIMARY KEY,
+  name    text NOT NULL,
+  balance int  NOT NULL CHECK (balance >= 0)
+);
+INSERT INTO accounts VALUES (1, 'alice', 100), (2, 'bob', 50);
+
+CREATE TABLE products (
+  id      int PRIMARY KEY,
+  stock   int NOT NULL,
+  version int NOT NULL DEFAULT 0
+);
+INSERT INTO products VALUES (1, 100, 0);
+```
+
+### Task 1 — Observe atomicity (easy)
+
+In T1, transfer **150** from Alice to Bob, crediting Bob *first*:
+
+```sql
+BEGIN;
+UPDATE accounts SET balance = balance + 150 WHERE id = 2;  -- Bob
+UPDATE accounts SET balance = balance - 150 WHERE id = 1;  -- Alice
+SELECT * FROM accounts;
+COMMIT;
+SELECT * FROM accounts;
+```
+
+Answer before looking: which statement fails, what does the `SELECT` inside
+the transaction print, what does `COMMIT` print, and what is Bob's balance
+at the end?
+
+<details><summary>Expected result</summary>
+
+- The Alice update fails: `new row for relation "accounts" violates check constraint`.
+- The `SELECT` fails with `current transaction is aborted, commands ignored until end of transaction block`.
+- `COMMIT` prints **`ROLLBACK`**. PostgreSQL won't commit an aborted transaction.
+- Bob is still at 50. His +150 was rolled back together with everything else.
+
+</details>
+
+### Task 2 — Observe isolation levels (easy)
+
+Reset first: `UPDATE accounts SET balance = 100 WHERE id = 1;`
+
+**2a. No dirty reads.**
+
+| Step | T1                                           | T2                                                   |
+|------|----------------------------------------------|------------------------------------------------------|
+| 1    |                                              | `BEGIN; UPDATE accounts SET balance = 999 WHERE id = 1;` |
+| 2    | `SELECT balance FROM accounts WHERE id = 1;` |                                                      |
+| 3    |                                              | `ROLLBACK;`                                          |
+
+**2b. Read Committed allows a non-repeatable read.**
+
+| Step | T1                                                  | T2                                                 |
+|------|-----------------------------------------------------|----------------------------------------------------|
+| 1    | `BEGIN;` `SELECT balance FROM accounts WHERE id = 1;` |                                                    |
+| 2    |                                                     | `UPDATE accounts SET balance = 200 WHERE id = 1;`  |
+| 3    | `SELECT balance FROM accounts WHERE id = 1;` `COMMIT;` |                                                  |
+
+**2c.** Do 2b again, but start T1 with
+`BEGIN ISOLATION LEVEL REPEATABLE READ;` and have T2 set the balance to 300.
+
+<details><summary>Expected result</summary>
+
+- 2a: T1 sees 100, not 999. T2's change hasn't been committed.
+- 2b: T1 sees 100 and then **200** inside the same transaction, because each statement gets a new snapshot.
+- 2c: T1 sees 200 both times. The snapshot is taken at the **first statement** (not at `BEGIN`) and kept for the whole transaction. After T1 commits, a new `SELECT` shows 300.
+
+</details>
+
+### Task 3 — Break it: reproduce the lost update (medium)
+
+```bash
+mkdir tx-lab && cd tx-lab && npm init -y && npm i pg
+```
+
+`lost-update.js`:
+
+```js
+const { Pool } = require('pg');
+const pool = new Pool({
+  connectionString: 'postgres://postgres:postgres@localhost:5433/postgres',
+  max: 20,
+});
+
+// ❌ naive read-modify-write
+async function buy(productId) {
+  const { rows } = await pool.query('SELECT stock FROM products WHERE id = $1', [productId]);
+  const stock = rows[0].stock;
+  if (stock < 1) return false;
+  await pool.query('UPDATE products SET stock = $1 WHERE id = $2', [stock - 1, productId]);
+  return true;
+}
+
+async function main() {
+  await pool.query('UPDATE products SET stock = 100, version = 0 WHERE id = 1');
+  const results = await Promise.allSettled(Array.from({ length: 50 }, () => buy(1)));
+  const sold = results.filter((r) => r.status === 'fulfilled' && r.value).length;
+  const failed = results.filter((r) => r.status === 'rejected').length;
+  const { rows } = await pool.query('SELECT stock FROM products WHERE id = 1');
+  console.log({ sold, failed, finalStock: rows[0].stock, expected: 100 - sold });
+  await pool.end();
+}
+main();
+```
+
+Run `node lost-update.js`. You should see `finalStock` **much higher** than
+`expected`, which means the shop sold items it never took out of stock. If
+the numbers happen to match, raise the 50 to 200.
+
+Then explain the timeline that caused it, in your own words.
+
+### Task 4 — "Just add a transaction" (medium)
+
+Change `buy()` so it checks out one client, wraps the same SELECT and UPDATE
+in `BEGIN` / `COMMIT`, and calls `ROLLBACK` on error (use the pattern from
+6.2). Run it again.
+
+1. Is it fixed? Why or why not?
+2. Change `BEGIN` to `BEGIN ISOLATION LEVEL REPEATABLE READ`. Run it again. What do `failed` and `finalStock` show now? What is the error code?
+
+<details><summary>Expected result</summary>
+
+1. Not fixed. At Read Committed every request still reads 100, or some other stale value, and then writes an absolute number. A transaction alone doesn't stop two requests from reading the same value.
+2. `finalStock === expected` now, but many requests fail with `could not serialize access due to concurrent update` (SQLSTATE `40001`). Correctness has turned into errors, so you need a retry loop (see 6.3).
+
+</details>
+
+### Task 5 — Fix it three ways (medium)
+
+Write `buyAtomic`, `buyForUpdate` and `buyOptimistic` (the last one uses the
+`version` column and retries when `rowCount === 0`). Run each one with 50,
+and then with 150 concurrent buyers.
+
+For every version, check that:
+
+- `finalStock === 100 - sold`
+- with 150 buyers, `sold === 100` and the stock never goes below 0
+
+Then compare them: which one makes the fewest round trips, and which one
+makes other requests wait?
+
+<details><summary>Solution</summary>
+
+```js
+async function buyAtomic(id) {
+  const r = await pool.query(
+    'UPDATE products SET stock = stock - 1 WHERE id = $1 AND stock >= 1', [id]);
+  return r.rowCount === 1;
+}
+
+async function buyForUpdate(id) {
+  const c = await pool.connect();
+  try {
+    await c.query('BEGIN');
+    const { rows } = await c.query('SELECT stock FROM products WHERE id = $1 FOR UPDATE', [id]);
+    if (rows[0].stock < 1) { await c.query('ROLLBACK'); return false; }
+    await c.query('UPDATE products SET stock = stock - 1 WHERE id = $1', [id]);
+    await c.query('COMMIT');
+    return true;
+  } catch (e) {
+    await c.query('ROLLBACK');
+    throw e;
+  } finally {
+    c.release();
+  }
+}
+
+async function buyOptimistic(id) {
+  for (;;) {
+    const { rows } = await pool.query('SELECT stock, version FROM products WHERE id = $1', [id]);
+    const { stock, version } = rows[0];
+    if (stock < 1) return false;
+    const r = await pool.query(
+      'UPDATE products SET stock = $1, version = version + 1 WHERE id = $2 AND version = $3',
+      [stock - 1, id, version]);
+    if (r.rowCount === 1) return true;   // someone else won; read again and retry
+  }
+}
+```
+
+- **Atomic**: 1 round trip and no app-side logic. Concurrent updates still queue on the row lock, but each lock is held only for the length of one statement. Use it whenever the rule fits in a `WHERE`.
+- **FOR UPDATE**: 4–5 round trips, and the row lock is held for the whole transaction. Other buyers wait. Use it when you need app logic between the read and the write.
+- **Optimistic**: nobody waits, but under heavy contention on a single hot row there are lots of wasted retries. It's best when conflicts are rare, for example two people editing the same document.
+
+</details>
+
+### Task 6 — Deadlock (medium)
+
+| Step | T1                                                          | T2                                                          |
+|------|-------------------------------------------------------------|-------------------------------------------------------------|
+| 1    | `BEGIN; UPDATE accounts SET balance = balance - 1 WHERE id = 1;` |                                                        |
+| 2    |                                                             | `BEGIN; UPDATE accounts SET balance = balance - 1 WHERE id = 2;` |
+| 3    | `UPDATE accounts SET balance = balance + 1 WHERE id = 2;`   |                                                             |
+| 4    |                                                             | `UPDATE accounts SET balance = balance + 1 WHERE id = 1;`   |
+
+What happens at step 3 and step 4? How would you change the code of a
+`transfer(from, to)` function so this can never happen?
+
+<details><summary>Expected result</summary>
+
+- Step 3: T1 blocks, waiting for T2's lock on row 2.
+- Step 4: after about 1 second (`deadlock_timeout`), one session gets `ERROR: deadlock detected` (SQLSTATE `40P01`) and its transaction is aborted. The other one continues.
+- Fix: always lock or update rows in a consistent order, such as `ORDER BY id`, whatever the direction of the transfer. Also retry on `40P01`.
+
+</details>
+
+### Task 7 — Stretch: write skew (hard)
+
+```sql
+CREATE TABLE doctors (name text PRIMARY KEY, on_call bool NOT NULL);
+INSERT INTO doctors VALUES ('alice', true), ('bob', true);
+```
+
+The rule is that at least one doctor must stay on call. Each doctor runs:
+"if more than one doctor is on call, I can go off call."
+
+| Step | T1 (alice)                                                     | T2 (bob)                                                     |
+|------|----------------------------------------------------------------|--------------------------------------------------------------|
+| 1    | `BEGIN ISOLATION LEVEL REPEATABLE READ;` `SELECT count(*) FROM doctors WHERE on_call;` |                          |
+| 2    |                                                                | same `BEGIN` + `SELECT`                                      |
+| 3    | `UPDATE doctors SET on_call = false WHERE name = 'alice';`     |                                                              |
+| 4    |                                                                | `UPDATE doctors SET on_call = false WHERE name = 'bob';`     |
+| 5    | `COMMIT;`                                                      | `COMMIT;`                                                    |
+
+1. How many doctors are on call afterwards? Why didn't Repeatable Read stop it?
+2. Reset, then do it again with `SERIALIZABLE`. What happens?
+3. Find a fix that works even at Read Committed.
+
+<details><summary>Expected result</summary>
+
+1. Zero. Each transaction updated a **different** row, so there was no write-write conflict to detect. Each one decided based on a snapshot that went stale. That is write skew.
+2. One transaction fails with `could not serialize access due to read/write dependencies among transactions` (SQLSTATE `40001`), either at the `UPDATE` or at `COMMIT`. Retrying it makes the check see count = 1, so that doctor stays on call.
+3. Lock the rows the decision depends on: `SELECT ... FROM doctors WHERE on_call FOR UPDATE;`. The second transaction then waits, and because the query is re-evaluated against the latest committed rows, it sees only 1 doctor on call.
+
+</details>
+
+### Check your understanding
+
+1. Why doesn't `BEGIN`/`COMMIT` around a read-modify-write fix lost updates at Read Committed?
+2. Two requests run `UPDATE products SET stock = stock - 1 WHERE id = 1 AND stock >= 1` at the same time, with stock = 1. Walk through what PostgreSQL does with the second one.
+3. Your code runs `BEGIN`, charges the card through Stripe, and then the `INSERT INTO orders` fails and rolls back. What state is the system in now? How would you redesign it?
+4. Why can one transaction left open for hours in PostgreSQL make other tables slower?
+5. Why is `await pool.query('BEGIN')` followed by more `pool.query(...)` calls a bug?
+6. When would you *not* use `SERIALIZABLE` everywhere?
+
+<details><summary>Answers</summary>
+
+1. Read Committed only guarantees that you read committed data. It doesn't stop two transactions from reading the same committed value and then both writing an absolute result based on it. Nothing in that pattern ever conflicts.
+2. The second `UPDATE` blocks on the row lock. When the first one commits, PostgreSQL re-reads the **latest** version of the row (stock = 0) and checks the `WHERE` again. It no longer matches, so `rowCount = 0`.
+3. The customer was charged but has no order. The database can't roll back an HTTP call. Instead, create a `pending` order in a transaction, call Stripe with an idempotency key, and then mark the order paid in another transaction (or use an outbox or a reconciliation job). Never hold a transaction open across a network call.
+4. `VACUUM` can't remove dead row versions that the old transaction's snapshot might still need. That holds back cleanup across the whole database, so tables and indexes bloat. The open transaction also keeps its row locks and its pooled connection the whole time.
+5. A pool may give each `query()` call a different connection. `BEGIN` opens a transaction on connection A, the `UPDATE`s run with autocommit on B and C, and the `COMMIT` lands on some other connection. Use `pool.connect()` and run everything on that one client.
+6. With heavy write contention you get many `40001` aborts. Every write path then needs retries, and throughput and latency get worse. A targeted fix, such as an atomic update or `FOR UPDATE` on the right rows, is often simpler and faster.
+
+</details>
+
 ## References
 
 - PostgreSQL — Transactions tutorial: https://www.postgresql.org/docs/current/tutorial-transactions.html
