@@ -667,6 +667,360 @@ Nhớ ba câu này:
    N+1 và query quá nặng xảy ra.**
 3. **Luôn đọc `errors`, batch bằng DataLoader, và giới hạn cost của query.**
 
+## 12. Bài tập thực hành
+
+Mục tiêu: tận mắt thấy pipeline parse → validate → execute và partial error,
+tái hiện vấn đề N+1, sửa nó bằng hai cách, rồi làm hỏng DataLoader theo đúng
+kiểu mà người ta hay làm. Thời gian: khoảng 1–2 giờ. Không cần database thật:
+một "DB" giả trong memory in ra một dòng `SQL:` cho mỗi lần gọi, nhờ vậy bạn
+đếm được số query.
+
+### Setup
+
+Cần Node.js 20+ (yêu cầu của Apollo Server 5). Đã chạy thử với
+`@apollo/server` 5.x, `graphql` 16.x, `dataloader` 2.x.
+
+```bash
+mkdir gql-lab && cd gql-lab && npm init -y && npm pkg set type=module
+npm i @apollo/server@5 graphql@16 dataloader@2
+```
+
+`server.js`:
+
+```js
+import { ApolloServer } from '@apollo/server';
+import { startStandaloneServer } from '@apollo/server/standalone';
+import DataLoader from 'dataloader';
+
+const typeDefs = `#graphql
+  type Query {
+    user(id: ID!): User
+    posts(first: Int = 10): [Post!]!
+    wait(ms: Int!): Int!
+  }
+  type Mutation {
+    renameUser(id: ID!, name: String!): User
+    wait(ms: Int!): Int!
+  }
+  type User {
+    id: ID!
+    name: String!
+    email: String
+    posts: [Post!]!
+  }
+  type Post {
+    id: ID!
+    title: String!
+    author: User!
+  }
+`;
+
+// ---- database giả: 10 user, 100 post ----
+const users = Array.from({ length: 10 }, (_, i) => ({
+  id: String(i + 1), name: `user${i + 1}`, email: `user${i + 1}@example.com`,
+}));
+const posts = Array.from({ length: 100 }, (_, i) => ({
+  id: String(i + 1), title: `Post ${i + 1}`, authorId: String(10 - (i % 10)), // post 1 → user 10
+}));
+
+let dbQueries = 0;
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const query = async (sql, rows) => {          // giả lập một round trip tới DB
+  dbQueries++; console.log(`  SQL: ${sql}`);
+  await sleep(5); return rows;
+};
+const clone = (u) => (u ? { ...u } : null);   // DB thật luôn trả về object mới
+const db = {
+  posts: (n) => query(`SELECT * FROM posts LIMIT ${n}`, posts.slice(0, n)),
+  userById: (id) => query(`SELECT * FROM users WHERE id = ${id}`,
+    clone(users.find((u) => u.id === id))),
+  postsByAuthor: (id) => query(`SELECT * FROM posts WHERE author_id = ${id}`,
+    posts.filter((p) => p.authorId === id)),
+  usersByIds: (ids) => query(`SELECT * FROM users WHERE id = ANY([${ids}])`,
+    users.filter((u) => ids.includes(u.id)).map(clone)),  // theo thứ tự trong bảng, giống SQL!
+};
+
+// ---- resolvers ----
+const resolvers = {
+  Query: {
+    user: (_p, { id }) => db.userById(id),
+    posts: (_p, { first }) => db.posts(first),
+    wait: async (_p, { ms }) => { await sleep(ms); return ms; },
+  },
+  Mutation: {
+    renameUser: (_p, { id, name }) => {
+      const u = users.find((x) => x.id === id);
+      if (u) u.name = name;
+      return u ?? null;
+    },
+    wait: async (_p, { ms }) => { await sleep(ms); return ms; },
+  },
+  User: {
+    posts: (user) => db.postsByAuthor(user.id),
+  },
+  Post: {
+    author: (post) => db.userById(post.authorId), // ❌ mỗi post một query
+  },
+};
+
+// ---- in ra số DB query của mỗi request ----
+const countQueries = {
+  async requestDidStart() {
+    dbQueries = 0;
+    return {
+      async willSendResponse() { console.log(`-- ${dbQueries} DB queries`); },
+    };
+  },
+};
+
+const server = new ApolloServer({
+  typeDefs,
+  resolvers,
+  plugins: [countQueries],
+  includeStacktraceInErrorResponses: false, // cho output của curl dễ đọc
+});
+const { url } = await startStandaloneServer(server, {
+  context: async () => ({}),
+  listen: { port: 4000 },
+});
+console.log(`GraphQL at ${url}`);
+```
+
+Chạy `node server.js` ở một terminal (sửa code xong thì nhớ restart). Ở
+terminal còn lại, tạo một hàm tiện ích:
+
+```bash
+gql() { curl -s -w '\nHTTP %{http_code}\n' http://localhost:4000/ -H 'content-type: application/json' -d "$1"; }
+```
+
+### Bài 1 — Quan sát pipeline (dễ)
+
+```bash
+gql '{"query":"{ user(id:\"1\") { name } }"}'
+gql '{"query":"{ user(id:\"1\") { name age } }"}'
+gql '{"query":"{ user(id:\"1\") { name "}'
+```
+
+Với mỗi request: HTTP status là gì, `extensions.code` là gì, và terminal của
+server có in dòng `SQL:` nào không? Đối chiếu xem mỗi request dừng ở phase
+nào trong mục 4.2.
+
+<details><summary>Kết quả mong đợi</summary>
+
+- Request 1: `{"data":{"user":{"name":"user1"}}}`, `HTTP 200`, một dòng `SQL:`. Response có đúng hình dạng của query.
+- Request 2: `Cannot query field "age" on type "User". Did you mean "name"?`, code `GRAPHQL_VALIDATION_FAILED`, `HTTP 400`, **`-- 0 DB queries`**. Validate thất bại nên không resolver nào được chạy.
+- Request 3: `Syntax Error: Expected Name, found <EOF>.`, code `GRAPHQL_PARSE_FAILED`, `HTTP 400`, 0 DB query. Nó còn chưa qua được bước parse.
+- Mã 400 là lựa chọn của Apollo Server cho các lỗi xảy ra trước khi execute. Server khác có thể trả 200 ở đây (xem 4.6).
+
+</details>
+
+### Bài 2 — Quan sát partial error và null propagation (dễ)
+
+Cả ba bước đều dùng query này: `gql '{"query":"{ user(id:\"1\") { name email } }"}'`
+
+1. Thêm `email: () => { throw new Error('Not authorized'); }` vào resolver của `User`.
+2. Bỏ dòng đó đi, thay vào đó cho `name` throw `new Error('boom')`.
+3. Giữ nguyên bước 2 và sửa schema thành `user(id: ID!): User!`.
+
+Mỗi lần, hãy đoán trước `data`, `errors[].path` và HTTP status. Làm xong thì
+trả mọi thứ về như cũ.
+
+<details><summary>Kết quả mong đợi</summary>
+
+1. `"data":{"user":{"name":"user1","email":null}}` kèm một error có `"path":["user","email"]`. `email` là nullable nên chỉ riêng field đó thành null.
+2. `"data":{"user":null}`. `name` là `String!`, nên null nổi lên parent nullable gần nhất là `user`.
+3. `"data":null`. Giờ `user` cũng non-null, nên null nổi lên tận root.
+- Cả ba đều trả **`HTTP 200`**. Đó là lý do bạn bắt buộc phải đọc `errors` (4.5, 9).
+
+</details>
+
+### Bài 3 — Quan sát thứ tự thực thi của query và mutation (dễ)
+
+```bash
+time gql '{"query":"{ a: wait(ms: 1000) b: wait(ms: 1000) }"}'
+time gql '{"query":"mutation { a: wait(ms: 1000) b: wait(ms: 1000) }"}'
+```
+
+Cùng một resolver, cùng alias. Mỗi request mất bao lâu, và tại sao?
+
+<details><summary>Kết quả mong đợi</summary>
+
+Query mất khoảng **1 s**, mutation khoảng **2 s**. graphql-js khởi chạy các root field của query đồng thời, còn root field của mutation chạy tuần tự theo thứ tự trong document (4.4). Chính alias (5.4) cho phép bạn gọi cùng một field hai lần.
+
+</details>
+
+### Bài 4 — Làm hỏng: vấn đề N+1 (trung bình)
+
+```bash
+gql '{"query":"{ posts(first: 50) { title author { name } } }"}'
+```
+
+Đếm số dòng `SQL:`. Có bao nhiêu author khác nhau? Vì sao resolver
+`Post.author` không thể tự "nhận ra" là các anh em của nó cũng cần đúng
+những user đó?
+
+<details><summary>Kết quả mong đợi</summary>
+
+`-- 51 DB queries`: 1 query lấy post và 50 câu `SELECT * FROM users WHERE id = ...`, dù chỉ có **10** author khác nhau. Mỗi lần gọi `Post.author` chỉ nhận được `parent` của riêng nó (một post). Execution là một lần duyệt cây, mỗi field của mỗi item gọi resolver một lần (4.2), nên không resolver nào nhìn thấy cả danh sách.
+
+</details>
+
+### Bài 5 — Sửa bằng hai cách (trung bình)
+
+**5a. DataLoader.** Viết hàm `createLoaders()`, trả về
+`{ loaders: createLoaders() }` từ hàm `context`, và đổi `Post.author` thành
+`(post, _args, ctx) => ctx.loaders.userById.load(post.authorId)`.
+Với batch function, trước tiên hãy viết phiên bản "hiển nhiên":
+
+```js
+userById: new DataLoader((ids) => db.usersByIds(ids)),
+```
+
+Chạy lại query ở Bài 4. Kiểm tra số query, **và** kiểm tra xem author của
+"Post 1" là ai (đúng ra phải là `user10`). Sau đó sửa lại batch function.
+
+**5b. Eager loading.** Trả `Post.author` về bản ngây thơ, thay vào đó cho
+`Query.posts` lấy hết các author cần dùng bằng một lần gọi `usersByIds` rồi
+gắn `author` vào từng post. `Post.author` đổi thành
+`(post) => post.author ?? db.userById(post.authorId)`.
+
+So sánh 5a và 5b bằng ba query sau:
+`{ posts(first: 50) { title author { name } } }`,
+`{ posts(first: 50) { title } }` và
+`{ user(id: "10") { posts { author { name } } } }`.
+
+<details><summary>Lời giải</summary>
+
+```js
+// 5a
+function createLoaders() {
+  return {
+    userById: new DataLoader(async (ids) => {
+      const rows = await db.usersByIds(ids);
+      const byId = new Map(rows.map((u) => [u.id, u]));
+      return ids.map((id) => byId.get(id) ?? null);   // cùng độ dài & thứ tự với ids
+    }),
+  };
+}
+
+// 5b
+posts: async (_p, { first }) => {
+  const rows = await db.posts(first);
+  const authors = await db.usersByIds([...new Set(rows.map((p) => p.authorId))]);
+  const byId = new Map(authors.map((u) => [u.id, u]));
+  return rows.map((p) => ({ ...p, author: byId.get(p.authorId) }));
+},
+```
+
+- Batch function "hiển nhiên" cho ra **2 query nhưng dữ liệu sai**: "Post 1" hiện `user1`. DB trả row theo thứ tự trong bảng (`1..10`), trong khi DataLoader hỏi `[10,9,...,1]`, và DataLoader ghép kết quả với key **theo vị trí**. Không có lỗi gì cả, chỉ là author bị sai một cách âm thầm.
+- 5a đã sửa đúng: `-- 2 DB queries`, `ANY([10,9,8,7,6,5,4,3,2,1])`. 50 lần `load` được loại trùng còn 10 key và gom vào một lần gọi.
+- 5b: query đầu cũng chỉ 2 query, nhưng **`{ posts { title } }` cũng tốn 2 query** vì nó lấy cả author dù không ai cần, và `user(id:"10") { posts { author } }` tốn **12 query**, vì đường đi đó không qua `Query.posts`, nên vẫn bị N+1.
+- Bài học: DataLoader sửa vấn đề ở mức **field**, nên mọi đường dẫn tới `Post.author` đều được batch. Eager loading chỉ sửa được một entry point. Nó vẫn ổn khi có một kiểu query chiếm đa số (thường kết hợp với việc nhìn trước `info`, để chỉ load khi field đó thực sự được chọn).
+
+</details>
+
+### Bài 6 — Làm hỏng: DataLoader dùng chung (trung bình)
+
+Một đồng nghiệp "tối ưu" 5a: tạo loader một lần duy nhất ở cấp module
+(`const sharedLoaders = createLoaders();`) rồi trả `{ loaders: sharedLoaders }`
+từ `context`. Restart server rồi chạy:
+
+```bash
+gql '{"query":"{ posts(first: 1) { author { id name } } }"}'
+gql '{"query":"mutation { renameUser(id:\"10\", name:\"Alice\") { name } }"}'
+gql '{"query":"{ posts(first: 1) { author { id name } } }"}'
+```
+
+Request thứ ba hiện tên gì, và chạy bao nhiêu query? Hoàn tác thay đổi rồi
+chạy lại ba request đó.
+
+<details><summary>Kết quả mong đợi</summary>
+
+- Loader dùng chung: request thứ ba vẫn hiện `"name":"user10"` và log `-- 1 DB queries`, không hề có query nào vào `users`. Cache của DataLoader là cache memoization, không có TTL. Không có gì xoá nó trừ khi bạn gọi `clear(key)` / `clearAll()`, nên nó cứ trả row cũ suốt vòng đời của process.
+- Loader theo request: request thứ ba hiện `"Alice"` và chạy 2 query.
+- Có auth thì còn tệ hơn: nếu batch function lọc theo quyền của user hiện tại, cache dùng chung sẽ đưa dữ liệu của user này cho user khác. Vì vậy mục 6.2 tạo loader **theo từng request**.
+
+</details>
+
+### Bài 7 — Nâng cao: row bị thiếu gặp `!` (khó)
+
+Với loader 5a đã sửa đúng, thêm `posts[0].authorId = '99';` (một user đã bị
+xoá) rồi chạy `{ posts(first: 3) { title author { name } } }`.
+
+1. Hai post còn lại bị sao? Tại sao?
+2. Sửa đúng một chỗ nào trong schema để các post khác vẫn hiện ra?
+
+<details><summary>Kết quả mong đợi</summary>
+
+1. `"data":null` với lỗi `Cannot return null for non-nullable field Post.author.` tại path `["posts",0,"author"]`. `author: User!` không được null, nên null nổi lên post. Post là một item `Post!`, nên null nổi tiếp lên list, mà `posts: [Post!]!` lại non-null, nên nó lên tới root. Một row hỏng xoá sạch toàn bộ response.
+2. Đổi thành `author: User` (nullable). Khi đó post 1 có `"author":null` còn các post khác vẫn trả về bình thường. Đây chính là lời khuyên "dùng `!` có chủ đích" ở 4.5. (Cách này chạy được vì batch function 5a trả `null` cho id không tồn tại. Nếu chỉ trả về những row tìm thấy, bạn sẽ gặp lỗi "same length as the Array of keys" của DataLoader.)
+
+</details>
+
+### Bài 8 — Nâng cao: giới hạn độ sâu của query (khó)
+
+`User.posts` và `Post.author` tạo thành một vòng, nên client có thể lồng
+chúng sâu bao nhiêu tuỳ thích. Thêm validation rule sau:
+
+```js
+import { GraphQLError } from 'graphql';
+
+const depthLimit = (max) => (context) => {
+  let depth = 0;
+  return {
+    Field: {
+      enter(node) {
+        depth++;
+        if (depth > max) {
+          context.reportError(new GraphQLError(`Query is too deep (max ${max})`, { nodes: [node] }));
+        }
+      },
+      leave() { depth--; },
+    },
+  };
+};
+// new ApolloServer({ ..., validationRules: [depthLimit(4)] })
+```
+
+Thử các query sau:
+
+```bash
+gql '{"query":"{ posts(first: 2) { author { posts { author { posts { title } } } } } }"}'
+gql '{"query":"{ posts(first: 2) { ...A } } fragment A on Post { author { posts { ...B } } } fragment B on Post { author { posts { title } } }"}'
+```
+
+Khi chưa có rule, query đầu chạy cả chục query (`User.posts` là một chỗ N+1
+thứ hai, chưa được batch). Có rule rồi thì sao? Vì sao query thứ hai lọt
+qua được? Chỉ giới hạn độ sâu thôi thì đã đủ an toàn chưa?
+
+<details><summary>Kết quả mong đợi</summary>
+
+- Query 1: `HTTP 400`, `Query is too deep (max 4)`, code `GRAPHQL_VALIDATION_FAILED`, 0 DB query. Nó bị chặn ngay ở phase validate, trước khi resolver nào chạy.
+- Query 2: chạy thành công (24 DB query khi đã có loader 5a), dù sâu y như query 1. Visitor duyệt từng **định nghĩa** fragment một cách riêng rẽ, nên bên trong `A` và `B` độ sâu lại bắt đầu từ 0. Một rule thật sự phải đi theo các fragment spread, và đó là một lý do nên dùng thư viện được maintain thay vì tự viết.
+- Độ sâu không phải là cost: `{ posts(first: 100000) { title } }` chỉ sâu 2. Bạn vẫn cần giới hạn `first`, cost analysis, giới hạn alias và timeout (7.3).
+
+</details>
+
+### Tự kiểm tra hiểu biết
+
+1. Ở Bài 1, một field không tồn tại tốn 0 DB query, nhưng ở Bài 2, resolver throw lỗi mà vẫn trả về partial data. Hai kiểu lỗi này khác nhau ở đâu?
+2. Vì sao batch function của DataLoader phải trả về mảng cùng độ dài và cùng thứ tự với `keys`? Không làm vậy thì chuyện gì xảy ra?
+3. Nêu hai lý do DataLoader phải được tạo theo từng request.
+4. Dashboard cho thấy `POST /graphql` trả HTTP 200 100% thời gian. Vì sao điều đó không có nghĩa là mọi thứ ổn, và bạn nên theo dõi gì thay thế?
+5. Vì sao DataLoader chỉ batch những lần load xảy ra "cùng lúc", và vì sao điều đó khớp với cách GraphQL thực thi một list?
+6. Service của bạn chỉ được gọi bởi một backend service khác, với ba kiểu request cố định. Bạn có dùng GraphQL không? Tại sao?
+
+<details><summary>Đáp án</summary>
+
+1. Field không tồn tại là lỗi **validation**: cả document bị từ chối trước khi execute, nên không có `data` và không resolver nào chạy. Resolver throw là lỗi **execution**: chỉ field đó thành null (rồi lan lên parent nullable gần nhất), mọi field khác vẫn được resolve bình thường.
+2. DataLoader resolve promise của key thứ `i` bằng giá trị thứ `i`. Sai thứ tự thì caller âm thầm nhận dữ liệu sai (Bài 5). Sai độ dài thì mọi lần load trong batch đó đều bị reject. SQL `WHERE id = ANY(...)` không đảm bảo thứ tự, cũng không trả row cho id không tồn tại, nên luôn phải map các row ngược lại theo `keys`.
+3. (a) Cache không bao giờ tự được xoá, nên một loader sống lâu sẽ trả dữ liệu cũ sau khi có ghi (Bài 6). (b) Kết quả thường phụ thuộc vào ai đang hỏi (authorization), nên cache dùng chung có thể làm lộ dữ liệu của user này cho user khác. Tạo theo request thì cache chỉ sống trong một response.
+4. GraphQL thường trả 200 ngay cả khi có `errors` hoặc `data` là null (Bài 2). Hãy theo dõi mảng `errors` (theo `extensions.code` và `path`), latency và tỉ lệ lỗi theo `operationName`, và thời gian của từng resolver.
+5. DataLoader gom các lời gọi `load()` xảy ra trong cùng một tick của event loop (6.2) rồi gọi batch function một lần. Khi engine complete một list, nó gọi resolver con cho từng item liên tiếp nhau mà không chờ giữa chừng, nên mọi lần load `Post.author` của cùng một list rơi vào cùng một batch.
+6. Có lẽ là không. Chỉ có một consumer đã biết trước và các kiểu request cố định, thì sự linh hoạt của GraphQL không mang lại gì, mà bạn vẫn phải trả giá cho schema, xử lý N+1 và giới hạn cost. gRPC hoặc REST đơn giản hơn (mục 10).
+
+</details>
+
 ## Tài liệu tham khảo
 
 - GraphQL specification: https://spec.graphql.org/

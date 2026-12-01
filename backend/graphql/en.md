@@ -668,6 +668,358 @@ Remember these three sentences:
    why N+1 and expensive queries happen.**
 3. **Always read `errors`, batch with DataLoader, and limit query cost.**
 
+## 12. Practice assignment
+
+Goal: see the parse → validate → execute pipeline and partial errors with
+your own eyes, reproduce the N+1 problem, fix it two ways, and break
+DataLoader the way people usually do. Time: ~1–2 hours. No database needed:
+a fake in-memory "DB" prints one `SQL:` line per call, so you can count the
+queries.
+
+### Setup
+
+Needs Node.js 20+ (Apollo Server 5 requirement). Tested with
+`@apollo/server` 5.x, `graphql` 16.x, `dataloader` 2.x.
+
+```bash
+mkdir gql-lab && cd gql-lab && npm init -y && npm pkg set type=module
+npm i @apollo/server@5 graphql@16 dataloader@2
+```
+
+`server.js`:
+
+```js
+import { ApolloServer } from '@apollo/server';
+import { startStandaloneServer } from '@apollo/server/standalone';
+import DataLoader from 'dataloader';
+
+const typeDefs = `#graphql
+  type Query {
+    user(id: ID!): User
+    posts(first: Int = 10): [Post!]!
+    wait(ms: Int!): Int!
+  }
+  type Mutation {
+    renameUser(id: ID!, name: String!): User
+    wait(ms: Int!): Int!
+  }
+  type User {
+    id: ID!
+    name: String!
+    email: String
+    posts: [Post!]!
+  }
+  type Post {
+    id: ID!
+    title: String!
+    author: User!
+  }
+`;
+
+// ---- fake database: 10 users, 100 posts ----
+const users = Array.from({ length: 10 }, (_, i) => ({
+  id: String(i + 1), name: `user${i + 1}`, email: `user${i + 1}@example.com`,
+}));
+const posts = Array.from({ length: 100 }, (_, i) => ({
+  id: String(i + 1), title: `Post ${i + 1}`, authorId: String(10 - (i % 10)), // post 1 → user 10
+}));
+
+let dbQueries = 0;
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const query = async (sql, rows) => {          // simulate one DB round trip
+  dbQueries++; console.log(`  SQL: ${sql}`);
+  await sleep(5); return rows;
+};
+const clone = (u) => (u ? { ...u } : null);   // a real DB returns fresh objects
+const db = {
+  posts: (n) => query(`SELECT * FROM posts LIMIT ${n}`, posts.slice(0, n)),
+  userById: (id) => query(`SELECT * FROM users WHERE id = ${id}`,
+    clone(users.find((u) => u.id === id))),
+  postsByAuthor: (id) => query(`SELECT * FROM posts WHERE author_id = ${id}`,
+    posts.filter((p) => p.authorId === id)),
+  usersByIds: (ids) => query(`SELECT * FROM users WHERE id = ANY([${ids}])`,
+    users.filter((u) => ids.includes(u.id)).map(clone)),  // table order, like SQL!
+};
+
+// ---- resolvers ----
+const resolvers = {
+  Query: {
+    user: (_p, { id }) => db.userById(id),
+    posts: (_p, { first }) => db.posts(first),
+    wait: async (_p, { ms }) => { await sleep(ms); return ms; },
+  },
+  Mutation: {
+    renameUser: (_p, { id, name }) => {
+      const u = users.find((x) => x.id === id);
+      if (u) u.name = name;
+      return u ?? null;
+    },
+    wait: async (_p, { ms }) => { await sleep(ms); return ms; },
+  },
+  User: {
+    posts: (user) => db.postsByAuthor(user.id),
+  },
+  Post: {
+    author: (post) => db.userById(post.authorId), // ❌ one query per post
+  },
+};
+
+// ---- print the number of DB queries per request ----
+const countQueries = {
+  async requestDidStart() {
+    dbQueries = 0;
+    return {
+      async willSendResponse() { console.log(`-- ${dbQueries} DB queries`); },
+    };
+  },
+};
+
+const server = new ApolloServer({
+  typeDefs,
+  resolvers,
+  plugins: [countQueries],
+  includeStacktraceInErrorResponses: false, // keep curl output readable
+});
+const { url } = await startStandaloneServer(server, {
+  context: async () => ({}),
+  listen: { port: 4000 },
+});
+console.log(`GraphQL at ${url}`);
+```
+
+Run `node server.js` in one terminal (restart it after every code change).
+In another terminal, define a helper:
+
+```bash
+gql() { curl -s -w '\nHTTP %{http_code}\n' http://localhost:4000/ -H 'content-type: application/json' -d "$1"; }
+```
+
+### Task 1 — Observe the pipeline (easy)
+
+```bash
+gql '{"query":"{ user(id:\"1\") { name } }"}'
+gql '{"query":"{ user(id:\"1\") { name age } }"}'
+gql '{"query":"{ user(id:\"1\") { name "}'
+```
+
+For each request: what HTTP status do you get, what is `extensions.code`,
+and does the server terminal print any `SQL:` line? Map each one to the
+phase in 4.2 where it stopped.
+
+<details><summary>Expected result</summary>
+
+- 1st: `{"data":{"user":{"name":"user1"}}}`, `HTTP 200`, one `SQL:` line. The response has exactly the shape of the query.
+- 2nd: `Cannot query field "age" on type "User". Did you mean "name"?`, code `GRAPHQL_VALIDATION_FAILED`, `HTTP 400`, **`-- 0 DB queries`**. Validation failed, so no resolver ran.
+- 3rd: `Syntax Error: Expected Name, found <EOF>.`, code `GRAPHQL_PARSE_FAILED`, `HTTP 400`, 0 DB queries. It never got past parsing.
+- The 400s are Apollo Server's choice for errors that happen before execution. Other servers may answer 200 here (see 4.6).
+
+</details>
+
+### Task 2 — Observe partial errors and null propagation (easy)
+
+Query used for all three steps: `gql '{"query":"{ user(id:\"1\") { name email } }"}'`
+
+1. Add `email: () => { throw new Error('Not authorized'); }` to the `User` resolvers.
+2. Remove it and make `name` throw `new Error('boom')` instead.
+3. Keep step 2 and change the schema to `user(id: ID!): User!`.
+
+Predict `data`, `errors[].path` and the HTTP status each time. Undo all of it afterwards.
+
+<details><summary>Expected result</summary>
+
+1. `"data":{"user":{"name":"user1","email":null}}` plus an error with `"path":["user","email"]`. `email` is nullable, so only that field becomes null.
+2. `"data":{"user":null}`. `name` is `String!`, so the null bubbles up to the nearest nullable parent, `user`.
+3. `"data":null`. Now `user` is non-null too, so the null reaches the root.
+- All three return **`HTTP 200`**, which is why you must read `errors` (4.5, 9).
+
+</details>
+
+### Task 3 — Observe query vs mutation execution order (easy)
+
+```bash
+time gql '{"query":"{ a: wait(ms: 1000) b: wait(ms: 1000) }"}'
+time gql '{"query":"mutation { a: wait(ms: 1000) b: wait(ms: 1000) }"}'
+```
+
+Same resolver, same aliases. How long does each take, and why?
+
+<details><summary>Expected result</summary>
+
+The query takes about **1 s**, the mutation about **2 s**. graphql-js starts query root fields concurrently, while mutation root fields run serially in document order (4.4). Aliases (5.4) are what let you call the same field twice.
+
+</details>
+
+### Task 4 — Break it: the N+1 problem (medium)
+
+```bash
+gql '{"query":"{ posts(first: 50) { title author { name } } }"}'
+```
+
+Count the `SQL:` lines. How many distinct authors are there? Why can't the
+`Post.author` resolver just "notice" that its siblings need the same users?
+
+<details><summary>Expected result</summary>
+
+`-- 51 DB queries`: 1 for posts and 50 `SELECT * FROM users WHERE id = ...`, even though there are only **10** distinct authors. Each `Post.author` call only gets its own `parent` (one post). Execution is a tree walk, one resolver call per field per item (4.2), so no resolver sees the whole list.
+
+</details>
+
+### Task 5 — Fix it two ways (medium)
+
+**5a. DataLoader.** Add a `createLoaders()` function, return
+`{ loaders: createLoaders() }` from the `context` function, and change
+`Post.author` to `(post, _args, ctx) => ctx.loaders.userById.load(post.authorId)`.
+For the batch function, first write the "obvious" version:
+
+```js
+userById: new DataLoader((ids) => db.usersByIds(ids)),
+```
+
+Run the Task 4 query. Check the count **and** check who the author of
+"Post 1" is (it should be `user10`). Then fix the batch function.
+
+**5b. Eager loading.** Revert to the naive `Post.author`, and instead make
+`Query.posts` fetch all the authors it needs with one `usersByIds` call and
+attach `author` to each post. `Post.author` becomes
+`(post) => post.author ?? db.userById(post.authorId)`.
+
+Compare 5a and 5b using these three queries:
+`{ posts(first: 50) { title author { name } } }`,
+`{ posts(first: 50) { title } }` and
+`{ user(id: "10") { posts { author { name } } } }`.
+
+<details><summary>Solution</summary>
+
+```js
+// 5a
+function createLoaders() {
+  return {
+    userById: new DataLoader(async (ids) => {
+      const rows = await db.usersByIds(ids);
+      const byId = new Map(rows.map((u) => [u.id, u]));
+      return ids.map((id) => byId.get(id) ?? null);   // same length & order as ids
+    }),
+  };
+}
+
+// 5b
+posts: async (_p, { first }) => {
+  const rows = await db.posts(first);
+  const authors = await db.usersByIds([...new Set(rows.map((p) => p.authorId))]);
+  const byId = new Map(authors.map((u) => [u.id, u]));
+  return rows.map((p) => ({ ...p, author: byId.get(p.authorId) }));
+},
+```
+
+- The "obvious" batch function gives **2 queries but wrong data**: "Post 1" shows `user1`. The DB returns rows in table order (`1..10`), DataLoader asked for `[10,9,...,1]`, and DataLoader matches results to keys **by position**. No error, just silently wrong authors.
+- 5a fixed: `-- 2 DB queries`, `ANY([10,9,8,7,6,5,4,3,2,1])`. The 50 loads are deduplicated to 10 keys and batched into one call.
+- 5b: 2 queries for the first query too, but **2 queries for `{ posts { title } }`**, where it fetches authors nobody asked for, and **12 queries** for `user(id:"10") { posts { author } }`, because that path doesn't go through `Query.posts`, so it's still N+1.
+- Takeaway: DataLoader fixes the problem at the **field** level, so every path to `Post.author` is batched. Eager loading only fixes one entry point. It's fine when one query shape dominates (often combined with `info` lookahead, so it only loads when the field is selected).
+
+</details>
+
+### Task 6 — Break it: a shared DataLoader (medium)
+
+A teammate "optimizes" 5a: create the loaders once at module level
+(`const sharedLoaders = createLoaders();`) and return `{ loaders: sharedLoaders }`
+from `context`. Restart, then run:
+
+```bash
+gql '{"query":"{ posts(first: 1) { author { id name } } }"}'
+gql '{"query":"mutation { renameUser(id:\"10\", name:\"Alice\") { name } }"}'
+gql '{"query":"{ posts(first: 1) { author { id name } } }"}'
+```
+
+What name does the third request show, and how many queries does it make?
+Undo the change and run the three requests again.
+
+<details><summary>Expected result</summary>
+
+- Shared loader: the third request still shows `"name":"user10"` and logs `-- 1 DB queries`, with no `users` query at all. DataLoader's cache is a memoization cache with no TTL. Nothing clears it unless you call `clear(key)` / `clearAll()`, so it serves the old row for the whole life of the process.
+- Per-request loader: the third request shows `"Alice"` and runs 2 queries.
+- It's worse with auth: if the batch function filters by the current user's permissions, a shared cache serves one user's data to another. That's why 6.2 creates loaders **per request**.
+
+</details>
+
+### Task 7 — Stretch: a missing row meets `!` (hard)
+
+With the fixed 5a loader, add `posts[0].authorId = '99';` (a deleted user)
+and run `{ posts(first: 3) { title author { name } } }`.
+
+1. What happens to the other two posts? Why?
+2. Which one schema change keeps the other posts visible?
+
+<details><summary>Expected result</summary>
+
+1. `"data":null` with `Cannot return null for non-nullable field Post.author.` at path `["posts",0,"author"]`. `author: User!` can't be null, so the null bubbles to the post. The post is a `Post!` item, so it bubbles to the list, and `posts: [Post!]!` is non-null, so it reaches the root. One bad row wipes out the whole response.
+2. Make it `author: User` (nullable). Then post 1 gets `"author":null` and the other posts come back normally. This is the "be deliberate with `!`" advice from 4.5. (It works because the 5a batch function returns `null` for missing ids. Returning only the rows found would give DataLoader's "same length as the Array of keys" error instead.)
+
+</details>
+
+### Task 8 — Stretch: limit query depth (hard)
+
+`User.posts` and `Post.author` form a cycle, so a client can nest them as
+deep as it likes. Add this validation rule:
+
+```js
+import { GraphQLError } from 'graphql';
+
+const depthLimit = (max) => (context) => {
+  let depth = 0;
+  return {
+    Field: {
+      enter(node) {
+        depth++;
+        if (depth > max) {
+          context.reportError(new GraphQLError(`Query is too deep (max ${max})`, { nodes: [node] }));
+        }
+      },
+      leave() { depth--; },
+    },
+  };
+};
+// new ApolloServer({ ..., validationRules: [depthLimit(4)] })
+```
+
+Try these:
+
+```bash
+gql '{"query":"{ posts(first: 2) { author { posts { author { posts { title } } } } } }"}'
+gql '{"query":"{ posts(first: 2) { ...A } } fragment A on Post { author { posts { ...B } } } fragment B on Post { author { posts { title } } }"}'
+```
+
+Without the rule, the first query runs dozens of queries (`User.posts` is a
+second, unbatched N+1). What happens with the rule? Why does the second
+query get through? Does a depth limit alone protect you?
+
+<details><summary>Expected result</summary>
+
+- 1st: `HTTP 400`, `Query is too deep (max 4)`, code `GRAPHQL_VALIDATION_FAILED`, 0 DB queries. It's rejected in the validate phase, before any resolver runs.
+- 2nd: it succeeds (24 DB queries with the 5a loader in place), even though it's just as deep. The visitor walks each fragment **definition** separately, so depth restarts at 0 inside `A` and `B`. A real rule has to follow fragment spreads, which is one reason to use a maintained library instead of writing your own.
+- Depth isn't cost: `{ posts(first: 100000) { title } }` is only depth 2. You also need caps on `first`, cost analysis, alias limits and timeouts (7.3).
+
+</details>
+
+### Check your understanding
+
+1. In Task 1 an unknown field cost 0 DB queries, but in Task 2 a throwing resolver still returned partial data. What's the difference between the two failures?
+2. Why must a DataLoader batch function return an array with the same length and order as `keys`? What happens if it doesn't?
+3. Give two reasons DataLoaders must be created per request.
+4. Your dashboard shows 100% HTTP 200 for `POST /graphql`. Why doesn't that mean everything is fine, and what would you monitor instead?
+5. Why does DataLoader only batch loads made "at the same time", and why does that fit how GraphQL executes a list?
+6. Your service is only called by one other backend service, with three fixed request shapes. Would you use GraphQL? Why or why not?
+
+<details><summary>Answers</summary>
+
+1. An unknown field fails **validation**: the whole document is rejected before execution, so there is no `data` and no resolver runs. A throwing resolver is an **execution** error: only that field becomes null (propagating up to the nearest nullable parent), and every other field is still resolved.
+2. DataLoader resolves the `i`-th key's promise with the `i`-th value. Wrong order silently gives callers the wrong data (Task 5). A different length makes every load in that batch reject. SQL `WHERE id = ANY(...)` guarantees neither order nor a row for missing ids, so always map the rows back onto `keys`.
+3. (a) The cache is never cleared automatically, so a long-lived loader serves stale data after writes (Task 6). (b) Results often depend on who is asking (authorization), so a shared cache can leak one user's data to another. Per request, the cache lives only as long as one response.
+4. GraphQL usually answers 200 even when `errors` is present or `data` is null (Task 2). Monitor the `errors` array (by `extensions.code` and `path`), latency and error rate per `operationName`, and resolver timings.
+5. DataLoader collects the `load()` calls made in the same tick of the event loop (6.2) and then calls the batch function once. When the engine completes a list, it calls the child resolver for every item one after another without waiting in between, so all the `Post.author` loads for one list land in the same batch.
+6. Probably not. With one known consumer and fixed shapes, GraphQL's flexibility buys nothing, and you still pay for the schema, N+1 handling and cost limits. gRPC or plain REST is simpler (section 10).
+
+</details>
+
 ## References
 
 - GraphQL specification: https://spec.graphql.org/
