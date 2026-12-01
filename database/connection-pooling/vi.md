@@ -541,6 +541,360 @@ Nhớ ba câu này:
 3. **Database nhìn thấy tổng của mọi pool; hãy tính ngân sách connection trên
    mọi process, pod, và function.**
 
+## 12. Bài tập thực hành
+
+Mục tiêu: tự đo xem pool giúp tiết kiệm được bao nhiêu, tận mắt thấy request
+xếp hàng, rồi tái hiện các bug kinh điển của pool (không dùng pool, leak, quá
+nhiều pool, giữ connection quá lâu) và sửa chúng. Thời gian: khoảng 1–2 giờ.
+
+### Setup
+
+Cố tình dùng một server nhỏ (`max_connections = 20`) để giới hạn lộ ra nhanh:
+
+```bash
+# host port 5433, so it can't collide with a local PostgreSQL on 5432
+docker run --name pool-lab -e POSTGRES_PASSWORD=postgres -p 5433:5432 \
+  -d postgres:17 -c max_connections=20
+
+mkdir pool-lab && cd pool-lab && npm init -y && npm i pg
+
+# a psql session for watching the server side (it uses 1 of the 20 slots)
+docker exec -it pool-lab psql -U postgres
+```
+
+Container được publish ra host port 5433 để không đụng với PostgreSQL có thể
+đang chạy sẵn trên máy ở port 5432. Lưu ý phiên psql cũng chiếm 1 trong 20 slot.
+
+```sql
+CREATE TABLE orders (id int PRIMARY KEY, status text NOT NULL);
+INSERT INTO orders SELECT g, 'new' FROM generate_series(1, 50) g;
+```
+
+`lab.js`, helper nhỏ dùng chung cho các script bên dưới:
+
+```js
+const { Pool } = require('pg');
+const URL = 'postgres://postgres:postgres@localhost:5433/postgres';
+
+// application_name lets you filter pg_stat_activity on 'pool-lab'
+const makePool = (opts) => new Pool({ connectionString: URL, application_name: 'pool-lab', ...opts });
+
+// run fn(1..n) concurrently, then print duration and failures
+async function burst(n, fn) {
+  const start = Date.now();
+  const results = await Promise.allSettled(Array.from({ length: n }, (_, i) => fn(i + 1)));
+  const failed = results.filter((r) => r.status === 'rejected');
+  console.log(`${n} calls: ${((Date.now() - start) / 1000).toFixed(1)} s, ` +
+    `ok=${n - failed.length}, failed=${failed.length}`, failed[0]?.reason.message ?? '');
+}
+
+module.exports = { URL, makePool, burst };
+```
+
+`application_name` giúp bạn lọc `pg_stat_activity` theo `'pool-lab'`; `burst`
+chạy `fn` n lần đồng thời rồi in ra thời gian và số lần lỗi.
+
+### Bài 1 — Quan sát chi phí mở connection (dễ)
+
+`connect-cost.js`:
+
+```js
+const { Client } = require('pg');
+const { URL, makePool } = require('./lab');
+const N = 200;
+
+async function measure(label, fn) {
+  const start = performance.now();
+  for (let i = 0; i < N; i++) await fn();
+  console.log(`${label}: ${((performance.now() - start) / N).toFixed(2)} ms per query`);
+}
+
+(async () => {
+  await measure('new Client per query', async () => {
+    const client = new Client({ connectionString: URL });
+    await client.connect();            // TCP + startup + SCRAM auth + backend fork
+    await client.query('SELECT 1');
+    await client.end();
+  });
+  const pool = makePool({ max: 1 });
+  await measure('pool.query          ', () => pool.query('SELECT 1'));  // same open connection
+  await pool.end();
+})();
+```
+
+Bạn đoán cách nào nhanh hơn, và nhanh hơn khoảng bao nhiêu? Chạy thử.
+
+<details><summary>Kết quả mong đợi</summary>
+
+Bản dùng pool **nhanh hơn trên 10 lần**. Trên laptop, `new Client` thường mất
+vài ms mỗi query (qua Docker Desktop thì lâu hơn), còn `pool.query` dưới 1 ms
+khá xa. Cả hai đều chạy cùng một câu `SELECT 1`. Toàn bộ chênh lệch nằm ở
+phần thiết lập connection trong §2.1: handshake, xác thực SCRAM, và PostgreSQL
+fork một backend process. Khi có TLS và đi qua nhiều availability zone,
+khoảng cách này còn lớn hơn nhiều.
+
+</details>
+
+### Bài 2 — Quan sát hàng đợi (dễ)
+
+`queue.js`: một pool 5 connection nhận cùng lúc 50 query, mỗi query chạy 1 giây.
+
+```js
+const { makePool, burst } = require('./lab');
+const pool = makePool({ max: 5 });
+
+const timer = setInterval(() => console.log(
+  { total: pool.totalCount, idle: pool.idleCount, waiting: pool.waitingCount }), 1000);
+
+burst(50, () => pool.query('SELECT pg_sleep(1)'))
+  .then(() => { clearInterval(timer); return pool.end(); });
+```
+
+Trong lúc script chạy, chạy câu này trong psql hai lần, cách nhau một hai giây:
+
+```sql
+SELECT pid, state, query FROM pg_stat_activity WHERE application_name = 'pool-lab';
+```
+
+Đoán trước tổng thời gian và các con số counter rồi mới chạy.
+
+<details><summary>Kết quả mong đợi</summary>
+
+- Counter: `{ total: 5, idle: 0, waiting: 45 }`, sau đó `waiting` giảm 5 mỗi giây cho tới 0.
+- Tổng thời gian khoảng **10 s**: 50 query × 1 s ÷ 5 connection. Đó chính là Little's Law (§4.4).
+- psql hiện đúng **5** dòng, tất cả `active`, đang chạy `SELECT pg_sleep(1)`. Các `pid` **giống hệt nhau** ở cả hai lần: cùng 5 backend process phục vụ cả 50 query.
+- 45 query còn lại hoàn toàn chưa tới database. Chúng đang chờ bên trong process Node.js của bạn. Đây là ý "quá tải biến thành xếp hàng" ở §3.
+
+</details>
+
+### Bài 3 — Làm hỏng nó: không dùng pool (dễ)
+
+`no-pool.js`: anti-pattern "mỗi request mở một connection" khi có 50 request ập tới cùng lúc.
+
+```js
+const { Client } = require('pg');
+const { URL, burst } = require('./lab');
+
+burst(50, async () => {              // ❌ every request opens its own connection
+  const client = new Client({ connectionString: URL });
+  await client.connect();
+  try {
+    await client.query('SELECT pg_sleep(1)');
+  } finally {
+    await client.end();
+  }
+});
+```
+
+<details><summary>Kết quả mong đợi</summary>
+
+```
+50 calls: 1.0 s, ok=19, failed=31 sorry, too many clients already
+```
+
+`ok` bằng 20 trừ đi những gì đang kết nối sẵn (19 nếu phiên psql đang mở).
+Server từ chối mọi connection vượt quá `max_connections` (`code` của lỗi là
+SQLSTATE `53300`, `too_many_connections`). Cách sửa: dùng chung một `Pool`
+(`max: 5`) và gọi `pool.query`. Cả 50 request đều thành công trong khoảng 10 s,
+giống Bài 2.
+
+Bài lab kết nối bằng superuser `postgres`. Một role ứng dụng bình thường sẽ bị
+từ chối sớm hơn, vì `superuser_reserved_connections` (mặc định 3) giữ lại mấy
+slot cuối cho superuser.
+
+</details>
+
+### Bài 4 — Làm hỏng nó: connection leak (trung bình)
+
+`leak.js`:
+
+```js
+const { makePool } = require('./lab');
+const pool = makePool({ max: 5, connectionTimeoutMillis: 1000 });
+
+// ❌ release() is skipped whenever the query throws
+async function getReport() {
+  const client = await pool.connect();
+  const { rows } = await client.query('SELECT * FROM reports_typo');  // table does not exist
+  client.release();
+  return rows;
+}
+
+(async () => {
+  for (let i = 1; i <= 7; i++) {
+    try { await getReport(); } catch (err) {
+      console.log(`call ${i}: ${err.message}`, { total: pool.totalCount, idle: pool.idleCount });
+    }
+  }
+  try { await pool.query('SELECT 1'); console.log('healthy query OK'); }
+  catch (err) { console.log(`healthy query: ${err.message}`); }
+  setTimeout(() => process.exit(0), 30_000);   // stay alive so you can inspect it
+})();
+```
+
+1. Lần gọi 6, 7 và câu `SELECT 1` "khoẻ mạnh" in ra gì?
+2. Trong lúc script vẫn chạy, `pg_stat_activity` hiện `state` gì cho các connection `pool-lab`? Vì sao database không "thấy" được leak?
+3. Sửa theo hai cách.
+
+<details><summary>Kết quả mong đợi & lời giải</summary>
+
+1. Lần 1–5 lỗi `relation "reports_typo" does not exist`, `total` tăng từ 1 lên 5 trong khi `idle` vẫn là 0. Lần 6, 7 và câu query khoẻ mạnh đều lỗi sau 1 s với **`timeout exceeded when trying to connect`**. Một bug ở một endpoint đã kéo sập mọi endpoint trong process. Nếu để mặc định `connectionTimeoutMillis: 0` thì chúng sẽ treo mãi thay vì lỗi.
+2. Năm dòng, tất cả `idle`. Theo góc nhìn của database, các session này đã chạy xong statement cuối và đang chờ statement tiếp theo. Chỉ pool biết chúng không bao giờ được trả lại, nên phải nhìn metrics của pool (`idleCount`, `waitingCount`, thời gian acquire) mới bắt được leak.
+3. Hai cách sửa:
+
+```js
+// (a) release on every path
+async function getReport() {
+  const client = await pool.connect();
+  try {
+    return (await client.query('SELECT * FROM reports_typo')).rows;
+  } finally {
+    client.release();
+  }
+}
+
+// (b) for a single query, don't check out a client at all
+const getReport = async () => (await pool.query('SELECT * FROM reports_typo')).rows;
+```
+
+Cả hai đều in lỗi "does not exist" 7 lần, rồi `healthy query OK`. Ưu tiên (b)
+khi không cần transaction, còn khi cần transaction thì dùng (a) (§6.1, và
+[bài tập transactions](../transactions/vi.md#12-bài-tập-thực-hành)).
+
+</details>
+
+### Bài 5 — Làm hỏng nó: pool size × số replica (trung bình)
+
+`replica.js` đóng vai một instance của app nhận 10 query đồng thời:
+
+```js
+const { makePool, burst } = require('./lab');
+const pool = makePool({ max: Number(process.env.POOL_MAX || 10), connectionTimeoutMillis: 5000 });
+
+burst(10, () => pool.query('SELECT pg_sleep(1)')).then(() => pool.end());
+```
+
+Chạy ba "replica" cùng lúc, mỗi cái dùng pool kích thước mặc định:
+
+```bash
+for i in 1 2 3; do node replica.js & done; wait
+```
+
+Chạy riêng từng replica thì không sao. Chạy chung thì chuyện gì xảy ra? Chọn
+một giá trị `POOL_MAX` để sửa, và giải thích công thức.
+
+<details><summary>Kết quả mong đợi & lời giải</summary>
+
+- Với `max` 10, ba replica đòi 30 connection, nhưng chỉ có 20 (19 nếu psql đang mở). Lần chạy nào cũng có lỗi `sorry, too many clients already`. Lỗi chia cho các replica khác nhau mỗi lần chạy, có khi một replica còn chạy trót lọt. Đây là loại bug chỉ xuất hiện sau khi bạn scale out (§4.5).
+- Ngân sách: `(max_connections − phần dự phòng cho psql/admin/migration) ÷ số replica` = `(20 − 5) ÷ 3` = **5**.
+
+```bash
+for i in 1 2 3; do POOL_MAX=5 node replica.js & done; wait
+```
+
+Cả 30 query đều thành công, mất khoảng **2 s** thay vì ~1 s, vì mỗi replica
+giờ xếp 10 query lên 5 connection. Pool đã biến một lỗi cứng thành một chút
+thời gian chờ. Trên production, hãy chia cho số replica *tối đa* của
+autoscaling, không phải số replica hiện tại. Quá một mức nào đó thì thêm
+external pooler (§5.4).
+
+</details>
+
+### Bài 6 — Làm hỏng nó: giữ connection trong lúc làm việc chậm (trung bình)
+
+`hold-time.js` là ví dụ ở §5.2 viết thành bản chạy được. Năm mươi order khác
+nhau cùng checkout một lúc, và mỗi request chờ 500 ms ở một payment API giả
+trong khi vẫn giữ connection và một transaction đang mở:
+
+```js
+const { makePool, burst } = require('./lab');
+const pool = makePool({ max: Number(process.env.POOL_MAX || 5) });
+const chargeCard = () => new Promise((r) => setTimeout(r, 500));   // fake HTTP call
+
+async function checkout(orderId) {     // ❌ connection held across the HTTP call
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    await client.query("UPDATE orders SET status = 'paying' WHERE id = $1", [orderId]);
+    await chargeCard();
+    await client.query("UPDATE orders SET status = 'paid' WHERE id = $1", [orderId]);
+    await client.query('COMMIT');
+  } catch (err) {
+    await client.query('ROLLBACK');
+    throw err;
+  } finally {
+    client.release();
+  }
+}
+
+burst(50, checkout).then(() => pool.end());
+```
+
+1. Chạy script. Trong lúc chạy, kiểm tra `SELECT state, count(*) FROM pg_stat_activity WHERE application_name = 'pool-lab' GROUP BY state;`.
+2. Thử sửa cách A: `POOL_MAX=50 node hold-time.js`.
+3. Thử sửa cách B: đưa `chargeCard()` ra khỏi transaction, giữ `max` là 5.
+
+So sánh thời gian và số lỗi của cả ba lần.
+
+<details><summary>Kết quả mong đợi & lời giải</summary>
+
+1. Khoảng **5.0 s**, `failed=0`. psql hiện **5 session `idle in transaction`**: đã được checkout, nhưng database không làm gì cho chúng cả. Little's Law: 50 × 0.5 s ÷ 5 = 5 s.
+2. Khoảng 0.5 s, nhưng `failed=30` (31 nếu psql đang mở) với `sorry, too many clients already`. Pool to hơn chỉ dời nút thắt sang `max_connections`, và trên production các connection thừa đó còn giữ row lock lâu hơn.
+3. Khoảng **0.5 s**, `failed=0`, vẫn chỉ với 5 connection:
+
+```js
+async function checkout(orderId) {
+  await pool.query("UPDATE orders SET status = 'paying' WHERE id = $1", [orderId]);
+  await chargeCard();       // no connection held while we wait
+  await pool.query("UPDATE orders SET status = 'paid' WHERE id = $1", [orderId]);
+}
+```
+
+Thời gian giữ connection giảm từ ~500 ms xuống khoảng một mili giây mỗi
+statement, nên 5 connection phục vụ 50 checkout đồng thời dễ dàng. Hãy rút
+ngắn thời gian giữ trước khi tăng pool. (Một luồng checkout thật còn cần trạng
+thái `pending` và idempotency key. Xem câu hỏi 3 của bài tập transactions.)
+
+</details>
+
+### Bài 7 — Nâng cao: hai bug chỉ tồn tại vì có pool (khó)
+
+**7a. Pool deadlock (§6.3).** Với `max: 5` và `connectionTimeoutMillis: 3000`,
+gọi đồng thời 5 lần một hàm làm lần lượt `pool.connect()` → `BEGIN` →
+`UPDATE orders ...` → chờ 100 ms → `pool.query('SELECT 1')` → `COMMIT`.
+Chuyện gì xảy ra, và mất bao lâu?
+
+**7b. Rò rỉ session state (§5.3).** Với `max: 1`, request A làm
+`pool.connect()`, `SET statement_timeout = '50ms'`, `release()`. Sau đó request B
+chạy `pool.query('SELECT pg_sleep(0.2)')`. B nhận được gì? Sửa A thế nào?
+
+<details><summary>Kết quả mong đợi</summary>
+
+- **7a:** sau ~3 s, cả 5 lần gọi đều lỗi `timeout exceeded when trying to connect`. Mỗi request giữ 1 connection và chờ connection thứ 6 không bao giờ tới. Với timeout mặc định là 0 thì process treo vĩnh viễn. Cách sửa: chạy query thứ hai trên `client`, tức connection bạn đang giữ.
+- **7b:** B lỗi `canceling statement due to statement timeout`, dù B chưa hề đặt timeout. Setting đó đã ở lại trên connection. Cách sửa: `BEGIN; SET LOCAL statement_timeout = '50ms'; ... COMMIT;` (tự reset khi transaction kết thúc), hoặc `client.release(true)` để huỷ hẳn connection thay vì trả về pool. Nếu bạn muốn một timeout chung cho mọi nơi, hãy đặt option `statement_timeout` trong config của `Pool` một lần thay vì set theo từng request.
+
+</details>
+
+### Tự kiểm tra hiểu biết
+
+1. Ở Bài 2, database chỉ chạy 5 query cùng lúc, vậy mà không có gì lỗi. 45 query còn lại nằm ở đâu, và điều gì giới hạn thời gian chúng được nằm đó?
+2. Một endpoint chạy 2,000 query/giây, thời gian giữ connection trung bình 20 ms. Trung bình nó chiếm bao nhiêu connection? Nếu con số đó quá lớn, bạn sửa gì trước?
+3. Vì sao giá trị mặc định `connectionTimeoutMillis: 0` của node-postgres là rủi ro trên production?
+4. Leak và query chậm đều dẫn tới `timeout exceeded when trying to connect`. Làm sao phân biệt hai trường hợp bằng `pg_stat_activity`?
+5. Bạn chuyển sang AWS Lambda với `max: 10` và có 300 invocation đồng thời. Chuyện gì xảy ra, và bạn thay đổi gì?
+6. Khi nào bạn *không* nên lấy connection từ pool dùng chung?
+
+<details><summary>Đáp án</summary>
+
+1. Trong hàng đợi của pool (`waitingCount`), tức là bên trong process Node.js chứ không phải trên database. Chúng chờ tới khi có connection được release hoặc hết `connectionTimeoutMillis`. Trên thực tế, timeout HTTP của phía gọi cũng giới hạn chúng.
+2. Little's Law: 2,000 × 0.020 s = **40** connection. Hãy rút ngắn thời gian giữ trước: thêm index, làm transaction gọn lại, đưa network call ra khỏi transaction. Chỉ tăng pool khi database thật sự còn dư năng lực.
+3. Khi pool cạn, mọi request đều chờ mãi mãi. Một leak hay một đợt traffic tăng vọt sẽ làm request treo thay vì fail nhanh: không có lỗi, không có `503` sớm, và request dồn đống trong memory. Hãy đặt timeout từ vài trăm ms tới vài giây.
+4. Query chậm hiện ra dưới dạng session `active` với `now() - query_start` lớn. Leak hiện ra dưới dạng session `idle` (hoặc `idle in transaction` nếu leak giữa chừng transaction) có `state_change` đã cũ, trong khi `idleCount` của pool vẫn là 0.
+5. Mỗi instance có pool riêng, nên có thể lên tới 300 × 10 = 3,000 connection trong khi `max_connections` chỉ vài trăm, và bạn gặp lỗi `too many clients`. Đặt `max` là 1–2, tạo pool bên ngoài handler, và đặt RDS Proxy hoặc PgBouncer trước database (§7).
+6. Với `LISTEN` (cần một session sống lâu giữ nguyên đăng ký), với advisory lock mức session, và với script chạy một lần hoặc migration chỉ chạy vài statement rồi thoát. Hãy dùng một `Client` riêng và đóng nó khi xong. Và đừng bao giờ lấy thêm connection thứ hai từ pool bên trong một unit of work đang giữ sẵn một connection (Bài 7a).
+
+</details>
+
 ## Tài liệu tham khảo
 
 - PostgreSQL — Connection settings (`max_connections`): https://www.postgresql.org/docs/current/runtime-config-connection.html
