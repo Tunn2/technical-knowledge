@@ -371,6 +371,450 @@ Nguyên tắc cho service Node:
 **Khi nào không:** việc nặng CPU (xử lý ảnh/video, biến đổi dữ liệu lớn, ML
 inference), trừ khi đẩy nó ra ngoài.
 
+## 12. Bài tập thực hành
+
+Mục tiêu: đoán đúng thứ tự callback, tận mắt thấy giới hạn 4 thread của
+thread pool, làm đứng một HTTP server thật chỉ bằng một lời gọi sync rồi đo nó,
+sau đó sửa bằng thread pool, worker thread và chia nhỏ (chunking). Thời gian:
+khoảng 1–2 giờ.
+
+### Setup
+
+Chỉ cần Node.js, không cài dependency nào. Dùng Node 20 trở lên (mọi thứ bên
+dưới đã chạy thử trên Node 22 LTS).
+
+```bash
+mkdir event-loop-lab && cd event-loop-lab
+node --version                          # v20+ (global fetch, libuv ≥ 1.45)
+node -p "require('os').cpus().length"   # Task 2 assumes at least 4 cores
+```
+
+Các số đo thời gian bên dưới lấy từ một máy (Apple M4 Pro, Node 22). Số tuyệt
+đối trên máy bạn sẽ khác. Cái cần để ý là *hình dạng* của kết quả: ai phải chờ
+ai. Nếu mọi thứ xong quá nhanh để quan sát, hãy tăng số vòng `1_000_000`.
+
+### Bài 1 — Quan sát: đoán thứ tự (dễ)
+
+`order.js`:
+
+```js
+const fs = require('node:fs');
+
+setTimeout(() => {
+  console.log('A timeout 1');
+  process.nextTick(() => console.log('B timeout 1 → nextTick'));
+  Promise.resolve().then(() => console.log('C timeout 1 → promise'));
+}, 0);
+setTimeout(() => console.log('D timeout 2'), 0);
+
+Promise.resolve()
+  .then(() => {
+    console.log('E promise 1');
+    process.nextTick(() => console.log('F promise 1 → nextTick'));
+  })
+  .then(() => console.log('G promise 2'));
+
+process.nextTick(() => {
+  console.log('H nextTick');
+  Promise.resolve().then(() => console.log('I nextTick → promise'));
+});
+
+(async () => {
+  console.log('J async fn start');
+  await null;
+  console.log('K after await');
+})();
+
+fs.readFile(__filename, () => {
+  setTimeout(() => console.log('L io → timeout'), 0);
+  setImmediate(() => console.log('M io → immediate'));
+});
+
+console.log('N sync end');
+```
+
+Viết ra thứ tự 14 chữ cái **trước khi** chạy `node order.js`. Dựa vào 4.3
+(hàng đợi nextTick và promise, được xả sau mỗi callback) và 6.1.
+
+Sau đó chạy đoạn này 100 lần và đếm xem dòng nào in ra trước:
+
+```js
+// race.js
+setTimeout(() => console.log('timeout'), 0);
+setImmediate(() => console.log('immediate'));
+```
+
+```bash
+for i in $(seq 100); do node race.js | head -1; done | sort | uniq -c
+```
+
+<details><summary>Kết quả mong đợi</summary>
+
+```
+J async fn start
+N sync end
+H nextTick
+E promise 1
+K after await
+I nextTick → promise
+G promise 2
+F promise 1 → nextTick
+A timeout 1
+B timeout 1 → nextTick
+C timeout 1 → promise
+D timeout 2
+M io → immediate
+L io → timeout
+```
+
+- **J, N**: code sync luôn chạy trước hết. Hàm `async` chạy sync cho tới `await` đầu tiên.
+- **H** trước **E**: hàng đợi nextTick được xả trước hàng đợi promise.
+- **E, K, I, G**: promise microtask chạy theo FIFO. E và K được script chính đưa vào hàng đợi, I được đưa vào trong lúc H chạy, còn G chỉ vào hàng đợi khi E chạy xong.
+- **F** sau G: một nextTick được tạo *bên trong* microtask phải chờ hàng đợi microtask rỗng, sau đó Node mới quay lại hàng đợi nextTick.
+- **A, B, C, D**: từ Node 11, cả hai hàng đợi được xả sau *từng* callback timer, nên B và C chạy trước D.
+- **M trước L** là được đảm bảo: trong callback I/O, phase check tới trước khi loop vòng lại phase timers.
+
+Thứ tự này giống hệt nhau trong 200 lần chạy. `race.js` thì khác: qua 100 lần
+chạy bạn thường sẽ thấy **cả hai** thứ tự, với tỉ lệ tuỳ máy (một lần chạy ở
+đây ra 94 `immediate` / 6 `timeout`). Đừng bao giờ dựa vào nó.
+
+</details>
+
+### Bài 2 — Quan sát: thread pool có 4 thread (dễ)
+
+`pool.js`:
+
+```js
+const crypto = require('node:crypto');
+
+const start = Date.now();
+for (let i = 1; i <= 8; i++) {
+  crypto.pbkdf2('secret', 'salt', 1_000_000, 64, 'sha512', () => {
+    console.log(`hash ${i} done at ${Date.now() - start} ms`);
+  });
+}
+```
+
+Chạy `node pool.js`, rồi `UV_THREADPOOL_SIZE=8 node pool.js`. Các mốc thời gian
+cho thấy pattern gì trong mỗi trường hợp?
+
+<details><summary>Kết quả mong đợi</summary>
+
+```
+$ node pool.js                 $ UV_THREADPOOL_SIZE=8 node pool.js
+hash 1 done at 204 ms          hash 2 done at 235 ms
+hash 2 done at 223 ms          hash 4 done at 241 ms
+hash 4 done at 227 ms          hash 5 done at 246 ms
+hash 3 done at 230 ms          hash 3 done at 254 ms
+hash 5 done at 406 ms          hash 1 done at 255 ms
+hash 8 done at 448 ms          hash 7 done at 270 ms
+hash 7 done at 476 ms          hash 8 done at 287 ms
+hash 6 done at 484 ms          hash 6 done at 290 ms
+```
+
+- Mặc định: **hai đợt, mỗi đợt 4 cái**. Hash 5–8 nằm chờ trong hàng đợi của libuv cho tới khi có thread trong pool rảnh (4.4).
+- Với 8 thread: chỉ một đợt, nếu máy có ít nhất 8 core. Nếu ít core hơn, các thread tranh nhau CPU và bạn được lợi ít hơn.
+- Thứ tự xong trong cùng một đợt không cố định. JS thread rảnh suốt thời gian đó, nó chỉ chạy các callback.
+- Ghi lại một lần hash mất bao lâu trên máy bạn (ở đây ~200 ms). Bài 3 sẽ cần con số này.
+
+</details>
+
+### Bài 3 — Làm hỏng nó: hash sync trong request handler (trung bình)
+
+Đây là một bug rất thực tế: handler login hay signup dùng API crypto dạng
+`*Sync` để hash password.
+
+`server.js`:
+
+```js
+const http = require('node:http');
+const crypto = require('node:crypto');
+const { monitorEventLoopDelay } = require('node:perf_hooks');
+
+const h = monitorEventLoopDelay({ resolution: 10 });
+h.enable();
+setInterval(() => {
+  const ms = (ns) => (ns / 1e6).toFixed(1);
+  console.log(`loop delay p50=${ms(h.percentile(50))}ms p99=${ms(h.percentile(99))}ms max=${ms(h.max)}ms`);
+  h.reset();
+}, 2000).unref();
+
+function hashSync(password) {
+  return crypto.pbkdf2Sync(password, 'salt', 1_000_000, 64, 'sha512').toString('hex');
+}
+
+http.createServer((req, res) => {
+  if (req.url === '/hash') {
+    const hash = hashSync('secret');          // ❌ blocks the JS thread
+    return res.end(hash.slice(0, 16) + '\n');
+  }
+  if (req.url === '/ping') return res.end('pong\n');
+  res.statusCode = 404;
+  res.end();
+}).listen(3000, () => console.log('listening on :3000'));
+```
+
+`load.js` là client. Nó bắn cùng lúc 8 request `/hash`, và trong lúc chờ thì
+cứ 100 ms gửi một `/ping`:
+
+```js
+const N = Number(process.argv[2] ?? 8);
+const base = 'http://localhost:3000';
+
+async function timed(path) {
+  const t0 = performance.now();
+  await (await fetch(base + path)).text();
+  return performance.now() - t0;
+}
+
+async function main() {
+  const t0 = performance.now();
+  const hashes = Promise.all(Array.from({ length: N }, () => timed('/hash')));
+
+  const pings = [];
+  const timer = setInterval(() => timed('/ping').then((ms) => pings.push(ms)), 100);
+
+  const hashTimes = await hashes;
+  clearInterval(timer);
+  await new Promise((r) => setTimeout(r, 200)); // let the last pings finish
+
+  const max = (xs) => Math.max(...xs).toFixed(0);
+  console.log(`total time:        ${(performance.now() - t0).toFixed(0)} ms`);
+  console.log(`slowest /hash:     ${max(hashTimes)} ms`);
+  console.log(`/ping count:       ${pings.length}`);
+  console.log(`slowest /ping:     ${max(pings)} ms`);
+}
+main();
+```
+
+```bash
+node server.js            # terminal 1
+node load.js              # terminal 2
+```
+
+Đoán trước khi chạy: `/ping` chậm nhất sẽ mất bao lâu? Dòng loop delay của
+server sẽ hiện gì?
+
+<details><summary>Kết quả mong đợi</summary>
+
+```
+# load.js                         # server.js
+total time:        1805 ms        loop delay p50=11.0ms p99=1360.0ms max=1360.0ms
+slowest /hash:     1571 ms        loop delay p50=11.1ms p99=11.3ms max=12.4ms
+/ping count:       15
+slowest /ping:     1473 ms
+```
+
+- 8 lần hash chạy **lần lượt từng cái** trên JS thread (~8 × 200 ms), và `/ping`, vốn chẳng làm gì, phải đứng chờ sau chúng hơn một giây.
+- Loop delay max nhảy từ ~11 ms lên hơn một giây. Khi server rảnh, các giá trị nằm ngay trên mức `resolution` (ở đây 10 ms), vì bộ đo tính khoảng thời gian giữa các lần timer của chính nó chạy. Hãy đọc các đỉnh so với mức nền đó.
+- Một endpoint `/health` cũng sẽ y hệt `/ping`. Đó là cách liveness probe fail trên một pod chỉ "đang bận" (mục 7).
+
+</details>
+
+### Bài 4 — Sửa theo hai cách (trung bình)
+
+Giữ nguyên `load.js`, chỉ sửa server:
+
+- **Cách A**: dùng `crypto.pbkdf2` bản async, chạy trên thread pool của libuv.
+- **Cách B**: chạy `pbkdf2Sync` trong một pool cố định gồm 4 worker thread (giống 6.4, nhưng dùng lại worker thay vì mỗi request tạo một cái mới).
+
+Handler trở thành `async` và gọi `await hash('secret')`. Chạy `load.js` với
+từng phiên bản. Rồi so sánh: `/ping` thay đổi thế nào, và vì sao tổng thời
+gian cho 8 lần hash ở cả hai cách vẫn khoảng 2 × 200 ms?
+
+<details><summary>Lời giải</summary>
+
+```js
+// Fix A: async API → libuv thread pool
+const { promisify } = require('node:util');
+const pbkdf2 = promisify(crypto.pbkdf2);
+
+async function hashAsync(password) {
+  return (await pbkdf2(password, 'salt', 1_000_000, 64, 'sha512')).toString('hex');
+}
+```
+
+```js
+// hash-worker.js
+const { parentPort } = require('node:worker_threads');
+const crypto = require('node:crypto');
+
+parentPort.on('message', (password) => {
+  // Sync is fine here: this is its own thread with its own event loop.
+  const hash = crypto.pbkdf2Sync(password, 'salt', 1_000_000, 64, 'sha512').toString('hex');
+  parentPort.postMessage(hash);
+});
+```
+
+```js
+// Fix B, in server.js: a tiny worker pool (no error handling; use piscina in production)
+const path = require('node:path');
+const { Worker } = require('node:worker_threads');
+
+const idle = [];
+const waiting = [];
+for (let i = 0; i < 4; i++) idle.push(new Worker(path.join(__dirname, 'hash-worker.js')));
+
+function hashInWorker(password) {
+  return new Promise((resolve) => {
+    const run = (w) => {
+      w.once('message', (hash) => {
+        resolve(hash);
+        const next = waiting.shift();
+        next ? next(w) : idle.push(w);
+      });
+      w.postMessage(password);
+    };
+    const w = idle.pop();
+    w ? run(w) : waiting.push(run);
+  });
+}
+```
+
+```js
+http.createServer(async (req, res) => {
+  if (req.url === '/hash') return res.end((await hashAsync('secret')).slice(0, 16) + '\n');
+  // ... (swap in hashInWorker for Fix B)
+});
+```
+
+Số đo trên cùng một máy:
+
+| Phiên bản          | total   | slowest /hash | slowest /ping | loop delay max |
+|--------------------|---------|---------------|---------------|----------------|
+| `pbkdf2Sync`       | 1805 ms | 1571 ms       | 1473 ms       | 1360 ms        |
+| A: `pbkdf2` async  | 713 ms  | 481 ms        | 6 ms          | 11.8 ms        |
+| B: 4 worker        | 699 ms  | 467 ms        | 6 ms          | 11.6 ms        |
+
+- `/ping` giảm từ ~1.5 s xuống vài ms, và loop delay đứng yên ở mức nền. JS thread đã được giải phóng.
+- Cả hai vẫn chạy **hai đợt, mỗi đợt 4 cái**. Cách A bị giới hạn bởi 4 thread của pool, cách B bởi 4 worker. Đẩy việc ra khỏi loop không tự sinh thêm CPU. Song song thật sự vẫn bị giới hạn bởi số core.
+- Ưu tiên **A** khi Node có sẵn bản async (`pbkdf2`, `scrypt`, `zlib`, `fs`). Cần đến **B** cho những việc CPU không có API async: `JSON.parse` cục lớn, xử lý ảnh bằng JS, thuật toán tự viết.
+
+</details>
+
+### Bài 5 — Làm hỏng rồi sửa: `async` không có nghĩa là non-blocking (trung bình)
+
+`batch.js` trông thì async, nhưng `enrich` chẳng hề làm I/O nào:
+
+```js
+// A "background" job processes 3M records. A heartbeat should print every 100 ms.
+const crypto = require('node:crypto');
+const records = Array.from({ length: 3_000_000 }, (_, i) => ({ id: i, email: `user${i}@example.com` }));
+
+async function enrich(r) {
+  // async keyword, but no real I/O inside: just sync CPU work
+  return crypto.createHash('sha256').update(r.email).digest('hex');
+}
+
+async function runJob() {
+  const t0 = Date.now();
+  for (let i = 0; i < records.length; i++) {
+    records[i].emailHash = await enrich(records[i]);
+  }
+  console.log(`job done in ${Date.now() - t0} ms`);
+}
+
+const start = Date.now();
+let beats = 0;
+const hb = setInterval(() => console.log(`heartbeat ${++beats} at ${Date.now() - start} ms`), 100);
+
+runJob().then(() => setTimeout(() => clearInterval(hb), 250));
+```
+
+1. Chạy thử. Heartbeat đầu tiên in ra lúc nào? Có tới 3 triệu lần `await`, vậy sao timer vẫn không được chạy?
+2. Có người "sửa" bằng cách cứ 10,000 record thì nhường một lần với `await new Promise((r) => process.nextTick(r))`. Thử xem. Có đỡ không?
+3. Đổi sang nhường bằng `setImmediate`. Rồi thử `setTimeout(r, 0)`. So sánh heartbeat và thời gian chạy job.
+
+<details><summary>Kết quả mong đợi</summary>
+
+```
+# 1. naive                       # 3. setImmediate every 10k
+job done in 1318 ms              heartbeat 1 at 101 ms
+heartbeat 1 at 1320 ms           heartbeat 2 at 204 ms
+heartbeat 2 at 1421 ms           ...
+                                 job done in 1351 ms
+```
+
+1. Không có heartbeat nào cho tới khi job xong. `await` một giá trị đã resolve thì phần tiếp theo chạy trong một **microtask**, mà hàng đợi microtask luôn được xả tới rỗng trước khi loop đi tiếp (4.3). Loop không bao giờ quay lại được phase timers.
+2. Không thay đổi gì: heartbeat đầu tiên vẫn tới sau khi job xong (~1440 ms ở đây). Hàng đợi nextTick cũng được xả hết trước khi loop đi tiếp (6.5).
+3. Với `setImmediate`, heartbeat đều đặn ~100 ms một lần và job chạy lâu gần như cũ (1351 so với 1318 ms ở đây). Mỗi chunk giờ kết thúc bằng một callback ở phase check, nên giữa hai chunk loop phải đi trọn một vòng (timers, poll).
+   - `setTimeout(r, 0)` cũng được nhưng chậm hơn (1649 ms ở đây): mỗi lần trong 300 lần nhường phải chờ ít nhất ~1 ms (mục 9).
+   - Kích thước chunk là một sự đánh đổi. Nhường sau mỗi 100 record thay vì mỗi 10,000 làm job chậm thêm ~400 ms ở đây. Hãy nhắm tới chunk chỉ tốn vài ms.
+
+```js
+for (let i = 0; i < records.length; i++) {
+  records[i].emailHash = await enrich(records[i]);
+  if (i % 10_000 === 0) await new Promise((r) => setImmediate(r));
+}
+```
+
+Chunking giữ cho process phản hồi được, nhưng vẫn dùng đúng một JS thread đó.
+Nếu job lớn hoặc chạy thường xuyên, hãy chuyển nó sang worker hoặc một
+background job queue.
+
+</details>
+
+### Bài 6 — Nâng cao: thread pool bị bỏ đói (khó)
+
+Cách A ở Bài 4 giải phóng loop, nhưng nó dời hàng đợi sang một chỗ bạn không
+nhìn thấy. `starve.js`:
+
+```js
+const crypto = require('node:crypto');
+const fs = require('node:fs');
+
+const start = Date.now();
+for (let i = 1; i <= 4; i++) {
+  crypto.pbkdf2('secret', 'salt', 1_000_000, 64, 'sha512', () =>
+    console.log(`hash ${i} done at ${Date.now() - start} ms`));
+}
+
+fs.readFile(__filename, () => console.log(`readFile done at ${Date.now() - start} ms`));
+setTimeout(() => console.log(`timer (1 ms) fired at ${Date.now() - start} ms`), 1);
+```
+
+1. Chạy `node starve.js`. Đọc một file nhỏ xíu lẽ ra chỉ mất ~1 ms. Thực tế mất bao lâu, và vì sao timer lại *không* bị trễ?
+2. Chạy `UV_THREADPOOL_SIZE=5 node starve.js`. Điều gì thay đổi?
+3. Trong một service thật, những lời gọi thường ngày nào sẽ bị ảnh hưởng y như vậy khi lượng login tăng đột biến? Nêu hai cách sửa.
+
+<details><summary>Kết quả mong đợi</summary>
+
+```
+$ node starve.js                     $ UV_THREADPOOL_SIZE=5 node starve.js
+timer (1 ms) fired at 1 ms           timer (1 ms) fired at 0 ms
+hash 4 done at 214 ms                readFile done at 1 ms
+readFile done at 214 ms              hash 4 done at 216 ms
+hash 2 done at 224 ms                hash 3 done at 216 ms
+hash 3 done at 225 ms                hash 1 done at 223 ms
+hash 1 done at 235 ms                hash 2 done at 230 ms
+```
+
+1. `readFile` phải chờ ~200 ms, cho tới khi có một lần hash xong và trả thread lại cho pool. Timer vẫn đúng giờ vì **loop không hề bị block**, chỉ có pool là đầy. Vì vậy chỉ nhìn event loop delay thì sẽ không thấy được vấn đề này.
+2. Có thêm thread thứ 5, `readFile` có ngay thread rảnh và xong trong ~1 ms.
+3. Mọi thứ chạy trên pool (4.4): `fs.*`, `dns.lookup()` (tức là mọi lời gọi ra ngoài kiểu `http.get('some-host')` cần resolve hostname), `zlib`, các hàm crypto async khác. Cách sửa: tăng `UV_THREADPOOL_SIZE` (phải set trước khi pool khởi động, ví dụ qua env var), chuyển việc hash sang các worker thread riêng (cách B gọi `pbkdf2Sync` bên trong worker, không dùng tới pool của libuv), cache DNS, hoặc rate-limit endpoint tốn kém đó.
+
+</details>
+
+### Tự kiểm tra hiểu biết
+
+1. Ở Bài 3, `/ping` không làm gì cả. Vậy sao nó mất hơn một giây? Một liveness probe của Kubernetes gọi vào `/health` sẽ dẫn tới chuyện gì?
+2. Vì sao `await` một giá trị đã resolve không bao giờ cho request khác cơ hội chạy, còn `await db.query(...)` thì có?
+3. p99 latency tăng gấp đôi, nhưng p99 event loop delay vẫn ở mức nền. Nêu hai nguyên nhân có thể.
+4. Một đồng nghiệp viết `return new Promise((resolve) => resolve(JSON.parse(hugeBody)))` và nói việc parse giờ đã async. Đúng không? Với một body 200 MB thì bạn sẽ làm gì?
+5. Bạn set `UV_THREADPOOL_SIZE=128` trên một pod 4 core. Nó sửa được gì, và không sửa được gì?
+6. Khi nào bạn *không* nên chuyển việc CPU sang worker thread?
+
+<details><summary>Đáp án</summary>
+
+1. Mọi callback đều chạy tới khi xong trên một JS thread duy nhất. Callback của `/ping` xếp hàng sau 8 lần hash sync nên phải chờ hết cả 8. Handler `/health` cũng bị kẹt y như vậy, probe sẽ timeout, và Kubernetes restart một pod chỉ đang bận chứ không hề hỏng, có khi ngay giữa sự cố.
+2. `await` luôn chạy phần tiếp theo trong một microtask, và microtask được xả hết trước khi loop đi tiếp. Nếu giá trị đã resolve sẵn, code chạy tiếp ngay và loop không bao giờ tới được phase poll. `await db.query()` chỉ resolve khi response của database về tới socket, và việc đó được phát hiện ở phase poll. Trong lúc chờ, JS thread rảnh để chạy các callback khác.
+3. (a) Downstream chậm (database, service khác): request chờ I/O trong khi loop rảnh. (b) Thread pool bị đầy (Bài 6): các lời gọi `fs`, `dns.lookup` hay crypto xếp hàng chờ 4 thread của pool trong khi bản thân loop vẫn phản hồi tốt. Một nguyên nhân hay gặp nữa là chờ connection rảnh trong connection pool của DB.
+4. Không. Hàm executor chạy sync, nên `JSON.parse` vẫn block thread y như trước (mục 9). Các lựa chọn: giới hạn kích thước body, dùng streaming parser, hoặc parse trong worker thread. Lưu ý gửi dữ liệu sang worker là copy nó (structured clone), trừ khi bạn transfer một `ArrayBuffer`, nên với payload khổng lồ thì chi phí copy đó cũng phải tính vào.
+5. Nó sửa được chuyện xếp hàng: các task nhanh trên pool như `fs` hay `dns.lookup` không còn phải chờ sau những lần hash chậm. Nó không tạo thêm CPU. 4 core vẫn hash được tổng lượng như cũ mỗi giây; nhiều thread hơn thì mỗi lần hash chỉ lâu hơn vì phải chia core. Nhiều thread cũng tốn thêm memory và context switch. Việc CPU vượt quá số core vẫn cần thêm process hoặc thêm máy.
+6. Khi việc quá nhỏ, chi phí `postMessage` cộng với copy dữ liệu còn lớn hơn bản thân việc đó. Khi đã có sẵn API async chạy trên thread pool (`crypto.scrypt`, `zlib`). Khi việc là I/O-bound (worker không làm việc chờ nhanh hơn). Và khi việc nặng và kéo dài, như encode video hay xuất báo cáo lớn: một queue với các worker process riêng hoặc một service riêng sẽ scale và fail độc lập với API.
+
+</details>
+
 ## Tài liệu tham khảo
 
 - Node.js — The Node.js Event Loop: https://nodejs.org/en/learn/asynchronous-work/event-loop-timers-and-nexttick

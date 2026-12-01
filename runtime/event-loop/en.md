@@ -375,6 +375,448 @@ Rules of thumb for Node services:
 **When not to:** CPU-heavy work (image/video processing, big data
 transformation, ML inference) unless it's offloaded.
 
+## 12. Practice assignment
+
+Goal: predict callback order, see the thread pool's limit of 4, block a real
+HTTP server with one sync call and measure it, then fix it with the thread
+pool, worker threads and chunking. Time: ~1–2 hours.
+
+### Setup
+
+Plain Node.js, no dependencies. Use Node 20 or newer (everything below was run
+on Node 22 LTS).
+
+```bash
+mkdir event-loop-lab && cd event-loop-lab
+node --version                          # v20+ (global fetch, libuv ≥ 1.45)
+node -p "require('os').cpus().length"   # Task 2 assumes at least 4 cores
+```
+
+Timings below come from one machine (Apple M4 Pro, Node 22). Your absolute
+numbers will differ. The *shape* (who waits for whom) is what matters. If
+everything finishes too fast to see, raise the `1_000_000` iteration counts.
+
+### Task 1 — Observe: predict the order (easy)
+
+`order.js`:
+
+```js
+const fs = require('node:fs');
+
+setTimeout(() => {
+  console.log('A timeout 1');
+  process.nextTick(() => console.log('B timeout 1 → nextTick'));
+  Promise.resolve().then(() => console.log('C timeout 1 → promise'));
+}, 0);
+setTimeout(() => console.log('D timeout 2'), 0);
+
+Promise.resolve()
+  .then(() => {
+    console.log('E promise 1');
+    process.nextTick(() => console.log('F promise 1 → nextTick'));
+  })
+  .then(() => console.log('G promise 2'));
+
+process.nextTick(() => {
+  console.log('H nextTick');
+  Promise.resolve().then(() => console.log('I nextTick → promise'));
+});
+
+(async () => {
+  console.log('J async fn start');
+  await null;
+  console.log('K after await');
+})();
+
+fs.readFile(__filename, () => {
+  setTimeout(() => console.log('L io → timeout'), 0);
+  setImmediate(() => console.log('M io → immediate'));
+});
+
+console.log('N sync end');
+```
+
+Write down the 14 letters in order **before** running `node order.js`. Use
+4.3 (nextTick vs promise queues, drained after every callback) and 6.1.
+
+Then run this one 100 times and count which line comes first:
+
+```js
+// race.js
+setTimeout(() => console.log('timeout'), 0);
+setImmediate(() => console.log('immediate'));
+```
+
+```bash
+for i in $(seq 100); do node race.js | head -1; done | sort | uniq -c
+```
+
+<details><summary>Expected result</summary>
+
+```
+J async fn start
+N sync end
+H nextTick
+E promise 1
+K after await
+I nextTick → promise
+G promise 2
+F promise 1 → nextTick
+A timeout 1
+B timeout 1 → nextTick
+C timeout 1 → promise
+D timeout 2
+M io → immediate
+L io → timeout
+```
+
+- **J, N**: all sync code runs first. An `async` function runs synchronously up to its first `await`.
+- **H** before **E**: the nextTick queue is drained before the promise queue.
+- **E, K, I, G**: promise microtasks run FIFO. E and K were queued by the main script, I was queued while H ran, and G only got queued when E finished.
+- **F** after G: a nextTick queued *from inside* a microtask waits until the microtask queue is empty, then Node goes back to the nextTick queue.
+- **A, B, C, D**: since Node 11, both queues are drained after *each* timer callback, so B and C run before D.
+- **M before L** is guaranteed: inside an I/O callback, the check phase comes before the loop wraps back to timers.
+
+This order was identical in 200 runs. `race.js` is different: you should usually
+see **both** orders across 100 runs, in a ratio that depends on your machine
+(one run here gave 94 `immediate` / 6 `timeout`). Never rely on it.
+
+</details>
+
+### Task 2 — Observe: the thread pool has 4 threads (easy)
+
+`pool.js`:
+
+```js
+const crypto = require('node:crypto');
+
+const start = Date.now();
+for (let i = 1; i <= 8; i++) {
+  crypto.pbkdf2('secret', 'salt', 1_000_000, 64, 'sha512', () => {
+    console.log(`hash ${i} done at ${Date.now() - start} ms`);
+  });
+}
+```
+
+Run `node pool.js`, then `UV_THREADPOOL_SIZE=8 node pool.js`. What pattern do
+the timestamps show in each case?
+
+<details><summary>Expected result</summary>
+
+```
+$ node pool.js                 $ UV_THREADPOOL_SIZE=8 node pool.js
+hash 1 done at 204 ms          hash 2 done at 235 ms
+hash 2 done at 223 ms          hash 4 done at 241 ms
+hash 4 done at 227 ms          hash 5 done at 246 ms
+hash 3 done at 230 ms          hash 3 done at 254 ms
+hash 5 done at 406 ms          hash 1 done at 255 ms
+hash 8 done at 448 ms          hash 7 done at 270 ms
+hash 7 done at 476 ms          hash 8 done at 287 ms
+hash 6 done at 484 ms          hash 6 done at 290 ms
+```
+
+- Default: **two waves of 4**. Hashes 5–8 wait in libuv's queue until a pool thread is free (4.4).
+- With 8 threads: one wave, if you have at least 8 cores. With fewer cores, the threads compete for CPU and you gain less.
+- The completion order inside a wave isn't fixed. The JS thread was idle the whole time; it only ran the callbacks.
+- Note how long one hash takes on your machine (~200 ms here). You'll need it in Task 3.
+
+</details>
+
+### Task 3 — Break it: a sync hash in a request handler (medium)
+
+This is a realistic bug: a login or signup handler that hashes with the
+`*Sync` crypto API.
+
+`server.js`:
+
+```js
+const http = require('node:http');
+const crypto = require('node:crypto');
+const { monitorEventLoopDelay } = require('node:perf_hooks');
+
+const h = monitorEventLoopDelay({ resolution: 10 });
+h.enable();
+setInterval(() => {
+  const ms = (ns) => (ns / 1e6).toFixed(1);
+  console.log(`loop delay p50=${ms(h.percentile(50))}ms p99=${ms(h.percentile(99))}ms max=${ms(h.max)}ms`);
+  h.reset();
+}, 2000).unref();
+
+function hashSync(password) {
+  return crypto.pbkdf2Sync(password, 'salt', 1_000_000, 64, 'sha512').toString('hex');
+}
+
+http.createServer((req, res) => {
+  if (req.url === '/hash') {
+    const hash = hashSync('secret');          // ❌ blocks the JS thread
+    return res.end(hash.slice(0, 16) + '\n');
+  }
+  if (req.url === '/ping') return res.end('pong\n');
+  res.statusCode = 404;
+  res.end();
+}).listen(3000, () => console.log('listening on :3000'));
+```
+
+`load.js` is the client. It sends 8 `/hash` requests at once, and a `/ping`
+every 100 ms while they run:
+
+```js
+const N = Number(process.argv[2] ?? 8);
+const base = 'http://localhost:3000';
+
+async function timed(path) {
+  const t0 = performance.now();
+  await (await fetch(base + path)).text();
+  return performance.now() - t0;
+}
+
+async function main() {
+  const t0 = performance.now();
+  const hashes = Promise.all(Array.from({ length: N }, () => timed('/hash')));
+
+  const pings = [];
+  const timer = setInterval(() => timed('/ping').then((ms) => pings.push(ms)), 100);
+
+  const hashTimes = await hashes;
+  clearInterval(timer);
+  await new Promise((r) => setTimeout(r, 200)); // let the last pings finish
+
+  const max = (xs) => Math.max(...xs).toFixed(0);
+  console.log(`total time:        ${(performance.now() - t0).toFixed(0)} ms`);
+  console.log(`slowest /hash:     ${max(hashTimes)} ms`);
+  console.log(`/ping count:       ${pings.length}`);
+  console.log(`slowest /ping:     ${max(pings)} ms`);
+}
+main();
+```
+
+```bash
+node server.js            # terminal 1
+node load.js              # terminal 2
+```
+
+Before running: how long should the slowest `/ping` take? What will the
+server's loop delay line show?
+
+<details><summary>Expected result</summary>
+
+```
+# load.js                         # server.js
+total time:        1805 ms        loop delay p50=11.0ms p99=1360.0ms max=1360.0ms
+slowest /hash:     1571 ms        loop delay p50=11.1ms p99=11.3ms max=12.4ms
+/ping count:       15
+slowest /ping:     1473 ms
+```
+
+- The 8 hashes run **one after another** on the JS thread (~8 × 200 ms), and `/ping`, which does nothing, waits behind them for well over a second.
+- Loop delay max jumps from ~11 ms to over a second. On an idle server the values sit just above the `resolution` (10 ms here), because the sampler measures the time between its own timer ticks. Read spikes relative to that baseline.
+- A `/health` endpoint would behave exactly like `/ping`. That's how a liveness probe ends up failing on a pod that is "only busy" (section 7).
+
+</details>
+
+### Task 4 — Fix it two ways (medium)
+
+Keep `load.js` and change only the server:
+
+- **Fix A**: use the async `crypto.pbkdf2`, which runs on the libuv thread pool.
+- **Fix B**: run `pbkdf2Sync` in a small, fixed pool of 4 worker threads (6.4, but reuse the workers instead of creating one per request).
+
+The handler becomes `async` and does `await hash('secret')`. Run `load.js`
+against each version. Then compare: what happened to `/ping`, and why is the
+total time for 8 hashes still around 2 × 200 ms in both?
+
+<details><summary>Solution</summary>
+
+```js
+// Fix A: async API → libuv thread pool
+const { promisify } = require('node:util');
+const pbkdf2 = promisify(crypto.pbkdf2);
+
+async function hashAsync(password) {
+  return (await pbkdf2(password, 'salt', 1_000_000, 64, 'sha512')).toString('hex');
+}
+```
+
+```js
+// hash-worker.js
+const { parentPort } = require('node:worker_threads');
+const crypto = require('node:crypto');
+
+parentPort.on('message', (password) => {
+  // Sync is fine here: this is its own thread with its own event loop.
+  const hash = crypto.pbkdf2Sync(password, 'salt', 1_000_000, 64, 'sha512').toString('hex');
+  parentPort.postMessage(hash);
+});
+```
+
+```js
+// Fix B, in server.js: a tiny worker pool (no error handling; use piscina in production)
+const path = require('node:path');
+const { Worker } = require('node:worker_threads');
+
+const idle = [];
+const waiting = [];
+for (let i = 0; i < 4; i++) idle.push(new Worker(path.join(__dirname, 'hash-worker.js')));
+
+function hashInWorker(password) {
+  return new Promise((resolve) => {
+    const run = (w) => {
+      w.once('message', (hash) => {
+        resolve(hash);
+        const next = waiting.shift();
+        next ? next(w) : idle.push(w);
+      });
+      w.postMessage(password);
+    };
+    const w = idle.pop();
+    w ? run(w) : waiting.push(run);
+  });
+}
+```
+
+```js
+http.createServer(async (req, res) => {
+  if (req.url === '/hash') return res.end((await hashAsync('secret')).slice(0, 16) + '\n');
+  // ... (swap in hashInWorker for Fix B)
+});
+```
+
+Measured on the same machine:
+
+| Version            | total   | slowest /hash | slowest /ping | loop delay max |
+|--------------------|---------|---------------|---------------|----------------|
+| `pbkdf2Sync`       | 1805 ms | 1571 ms       | 1473 ms       | 1360 ms        |
+| A: async `pbkdf2`  | 713 ms  | 481 ms        | 6 ms          | 11.8 ms        |
+| B: 4 workers       | 699 ms  | 467 ms        | 6 ms          | 11.6 ms        |
+
+- `/ping` goes from ~1.5 s to single-digit ms, and loop delay stays at its baseline. The JS thread is free again.
+- Both still run in **two waves of 4**. Fix A is capped by the 4 pool threads, Fix B by the 4 workers. Offloading moves the work off the loop, but it doesn't create CPU. Real parallelism is limited by cores.
+- Prefer **A** when Node has an async version (`pbkdf2`, `scrypt`, `zlib`, `fs`). You need **B** for CPU work that has no async API: a big `JSON.parse`, image processing in JS, your own algorithms.
+
+</details>
+
+### Task 5 — Break and fix: `async` is not non-blocking (medium)
+
+`batch.js` looks async, but `enrich` never does any I/O:
+
+```js
+// A "background" job processes 3M records. A heartbeat should print every 100 ms.
+const crypto = require('node:crypto');
+const records = Array.from({ length: 3_000_000 }, (_, i) => ({ id: i, email: `user${i}@example.com` }));
+
+async function enrich(r) {
+  // async keyword, but no real I/O inside: just sync CPU work
+  return crypto.createHash('sha256').update(r.email).digest('hex');
+}
+
+async function runJob() {
+  const t0 = Date.now();
+  for (let i = 0; i < records.length; i++) {
+    records[i].emailHash = await enrich(records[i]);
+  }
+  console.log(`job done in ${Date.now() - t0} ms`);
+}
+
+const start = Date.now();
+let beats = 0;
+const hb = setInterval(() => console.log(`heartbeat ${++beats} at ${Date.now() - start} ms`), 100);
+
+runJob().then(() => setTimeout(() => clearInterval(hb), 250));
+```
+
+1. Run it. When does the first heartbeat print? There are 3 million `await`s. Why don't they let the timer run?
+2. Someone "fixes" it by yielding every 10,000 records with `await new Promise((r) => process.nextTick(r))`. Try it. Does it help?
+3. Yield with `setImmediate` instead. Then try `setTimeout(r, 0)`. Compare the heartbeats and the job time.
+
+<details><summary>Expected result</summary>
+
+```
+# 1. naive                       # 3. setImmediate every 10k
+job done in 1318 ms              heartbeat 1 at 101 ms
+heartbeat 1 at 1320 ms           heartbeat 2 at 204 ms
+heartbeat 2 at 1421 ms           ...
+                                 job done in 1351 ms
+```
+
+1. No heartbeat until the job ends. `await` on an already resolved value continues in a **microtask**, and the microtask queue is drained to empty before the loop moves on (4.3). The loop never gets back to the timers phase.
+2. No change: the first heartbeat still arrives after the job (~1440 ms here). The nextTick queue is also drained before the loop continues (6.5).
+3. With `setImmediate` the heartbeat ticks every ~100 ms and the job takes about the same time (1351 vs 1318 ms here). Each chunk now ends in a check-phase callback, so the loop goes through a full iteration (timers, poll) between chunks.
+   - `setTimeout(r, 0)` also works but is slower (1649 ms here): each of the 300 yields waits at least ~1 ms (section 9).
+   - Chunk size is a trade-off. Yielding every 100 records instead of every 10,000 cost ~400 ms extra here. Aim for chunks of a few ms of work.
+
+```js
+for (let i = 0; i < records.length; i++) {
+  records[i].emailHash = await enrich(records[i]);
+  if (i % 10_000 === 0) await new Promise((r) => setImmediate(r));
+}
+```
+
+Chunking keeps the process responsive, but it still uses the one JS thread.
+If the job is big or runs often, move it to a worker or a background job queue.
+
+</details>
+
+### Task 6 — Stretch: thread pool starvation (hard)
+
+Fix A from Task 4 frees the loop, but it moves the queue somewhere you can't
+see. `starve.js`:
+
+```js
+const crypto = require('node:crypto');
+const fs = require('node:fs');
+
+const start = Date.now();
+for (let i = 1; i <= 4; i++) {
+  crypto.pbkdf2('secret', 'salt', 1_000_000, 64, 'sha512', () =>
+    console.log(`hash ${i} done at ${Date.now() - start} ms`));
+}
+
+fs.readFile(__filename, () => console.log(`readFile done at ${Date.now() - start} ms`));
+setTimeout(() => console.log(`timer (1 ms) fired at ${Date.now() - start} ms`), 1);
+```
+
+1. Run `node starve.js`. Reading a tiny file should take ~1 ms. How long does it take, and why is the timer *not* delayed?
+2. Run `UV_THREADPOOL_SIZE=5 node starve.js`. What changes?
+3. In a real service, which everyday calls would suffer the same way during a login spike? Name two fixes.
+
+<details><summary>Expected result</summary>
+
+```
+$ node starve.js                     $ UV_THREADPOOL_SIZE=5 node starve.js
+timer (1 ms) fired at 1 ms           timer (1 ms) fired at 0 ms
+hash 4 done at 214 ms                readFile done at 1 ms
+readFile done at 214 ms              hash 4 done at 216 ms
+hash 2 done at 224 ms                hash 3 done at 216 ms
+hash 3 done at 225 ms                hash 1 done at 223 ms
+hash 1 done at 235 ms                hash 2 done at 230 ms
+```
+
+1. `readFile` waits ~200 ms, until a hash frees a pool thread. The timer is on time because **the loop isn't blocked**: only the pool is full. That's why event loop delay alone won't reveal this problem.
+2. With a 5th thread, `readFile` gets a free thread and finishes in ~1 ms.
+3. Anything on the pool (4.4): `fs.*`, `dns.lookup()` (so every outgoing `http.get('some-host')` that resolves a hostname), `zlib`, other async crypto. Fixes: raise `UV_THREADPOOL_SIZE` (it must be set before the pool starts, e.g. as an env var), move hashing to dedicated worker threads (Fix B calls `pbkdf2Sync` inside the worker, which doesn't use the libuv pool), cache DNS, or rate-limit the expensive endpoint.
+
+</details>
+
+### Check your understanding
+
+1. In Task 3, `/ping` does no work at all. Why did it take over a second? What would a Kubernetes liveness probe on `/health` have done?
+2. Why does `await` on an already resolved value never let other requests run, while `await db.query(...)` does?
+3. Your p99 latency doubles, but event loop delay p99 stays at its baseline. Name two possible causes.
+4. A teammate writes `return new Promise((resolve) => resolve(JSON.parse(hugeBody)))` and says the parse is now async. Is it? What would you do with a 200 MB body instead?
+5. You set `UV_THREADPOOL_SIZE=128` on a 4-core pod. What does it fix, and what doesn't it fix?
+6. When would you *not* move CPU work into a worker thread?
+
+<details><summary>Answers</summary>
+
+1. Every callback runs to completion on the single JS thread. `/ping`'s callback was queued behind 8 sync hashes, so it waited for all of them. The `/health` handler would be stuck the same way, the probe would time out, and Kubernetes would restart a pod that was busy rather than broken, possibly in the middle of an incident.
+2. `await` always continues in a microtask, and microtasks are drained before the loop moves on. If the value is already resolved, the code continues straight away and the loop never reaches the poll phase. `await db.query()` resolves only when the database's response arrives on the socket, which is noticed in the poll phase. Until then the JS thread is free for other callbacks.
+3. (a) A slow downstream (database, another service): requests wait on I/O while the loop is idle. (b) Thread pool saturation (Task 6): `fs`, `dns.lookup` or crypto calls queue for the 4 pool threads while the loop itself stays responsive. A third common one is waiting for a free connection in a DB connection pool.
+4. No. The executor function runs synchronously, so `JSON.parse` blocks the thread exactly as before (section 9). Options: enforce a body size limit, use a streaming parser, or parse in a worker thread. Sending data to a worker copies it (structured clone) unless you transfer an `ArrayBuffer`, so for huge payloads that copy is part of the cost.
+5. It fixes queueing: quick pool tasks like `fs` or `dns.lookup` no longer wait behind slow hashes. It doesn't add CPU. 4 cores still do the same total amount of hashing per second; with many threads each hash just takes longer because they share the cores. More threads also mean more memory and context switching. CPU work beyond your core count needs more processes or machines.
+6. When the work is tiny, so the cost of `postMessage` plus copying the data outweighs it. When an async thread-pool API already exists (`crypto.scrypt`, `zlib`). When the work is I/O-bound (a worker doesn't make waiting faster). And when it's heavy and sustained, such as video encoding or large reports: a queue with separate worker processes or a separate service scales and fails independently of the API.
+
+</details>
+
 ## References
 
 - Node.js — The Node.js Event Loop: https://nodejs.org/en/learn/asynchronous-work/event-loop-timers-and-nexttick
