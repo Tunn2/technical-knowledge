@@ -14,6 +14,7 @@ Personal technical knowledge base.
 
 - Connection Pooling — [EN](database/connection-pooling/en.md) · [VI](database/connection-pooling/vi.md) — reuse a bounded set of open DB connections: amortize setup, turn overload into queueing, budget across all pods
 - Indexes — [EN](database/indexes/en.md) · [VI](database/indexes/vi.md) — B+tree lookups: sorted keys → row locations, leftmost-prefix rule, write cost
+- Transactions & ACID — [EN](database/transactions/en.md) · [VI](database/transactions/vi.md) — all-or-nothing units of work: WAL for atomicity/durability, MVCC + locks for isolation, know your isolation level
 
 ## JavaScript
 
