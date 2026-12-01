@@ -73,6 +73,31 @@ Every topic document should explain:
 9. Common misconceptions
 10. Backend perspective
 11. Summary / mental model
+12. Practice assignment
+
+### Practice assignment
+
+Every topic ends with a hands-on assignment so I can verify that I actually
+understand it, not just that I read it.
+
+- Put it in section 12 of both `en.md` and `vi.md` (same tasks, Vietnamese
+  explanation in `vi.md`).
+- Make it runnable locally: give the exact setup (e.g. a `docker run`
+  command, a schema, a small script) so I can start in minutes.
+- Progress from easy to hard:
+  1. **Observe**: reproduce the core behavior and see it with my own eyes.
+  2. **Break**: reproduce a realistic bug or failure caused by
+     misunderstanding the topic.
+  3. **Fix**: fix it, ideally in more than one way, and compare.
+  4. **Stretch** (optional): an edge case or a harder variant.
+- Each task states what I should expect to see, so I can check myself.
+- End with a few short conceptual questions ("why", "what if", "when not
+  to") that test the mental model.
+- Put solutions and answers inside collapsible
+  `<details><summary>Solution</summary> ... </details>` blocks so I can try
+  first.
+- Only use tools and behavior that I can verify; mark anything
+  version-specific.
 
 Prefer concrete examples over abstract explanations.
 
