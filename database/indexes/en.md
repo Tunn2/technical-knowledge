@@ -412,6 +412,302 @@ Remember these three sentences:
    leftmost prefix of its columns.**
 3. **The planner decides; verify with `EXPLAIN ANALYZE`, not intuition.**
 
+## 12. Practice assignment
+
+Goal: watch the planner switch between Seq Scan and index scans, reproduce
+the index mistakes juniors make most often, and fix each one. Time: ~1–2 hours.
+
+### Setup
+
+```bash
+# no -p flag needed: everything runs through docker exec
+docker run --name idx-lab -e POSTGRES_PASSWORD=postgres -d postgres:17
+docker exec -it idx-lab psql -U postgres
+```
+
+```sql
+\timing on
+
+CREATE TABLE users (
+  id         bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  email      text        NOT NULL,
+  created_at timestamptz NOT NULL
+);
+
+CREATE TABLE orders (
+  id         bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  user_id    bigint      NOT NULL REFERENCES users (id),
+  status     text        NOT NULL,
+  total      numeric     NOT NULL,
+  created_at timestamptz NOT NULL
+);
+
+-- 100k users, mixed-case emails like real sign-up data
+INSERT INTO users (email, created_at)
+SELECT 'User' || i || '@Example.com', now() - random() * interval '730 days'
+FROM generate_series(1, 100000) AS i;
+
+-- 2M orders for users 1..90000 only (users 90001..100000 have no orders)
+-- status: ~90% delivered, ~9% cancelled, ~1% pending
+INSERT INTO orders (user_id, status, total, created_at)
+SELECT 1 + floor(random() * 90000)::bigint,
+       CASE WHEN r < 0.90 THEN 'delivered'
+            WHEN r < 0.99 THEN 'cancelled'
+            ELSE 'pending' END,
+       round((random() * 500)::numeric, 2),
+       now() - random() * interval '365 days'
+FROM (SELECT random() AS r FROM generate_series(1, 2000000)) AS s;
+
+VACUUM ANALYZE;   -- fresh statistics + visibility map; always do this after a bulk load
+```
+
+Loading takes a few seconds. `orders` is about 146 MB, or ~18,700 pages of
+8 KB (`SELECT pg_relation_size('orders') / 8192;`). Keep that number in mind.
+
+Throughout, use `EXPLAIN (ANALYZE, BUFFERS)`. Timings vary from machine to
+machine, so judge by **plan node types** and **Buffers** (pages touched,
+`shared hit` + `read`), not by milliseconds. Note that `EXPLAIN ANALYZE`
+really executes the statement.
+
+### Task 1 — Observe: Seq Scan vs index lookup (easy)
+
+```sql
+EXPLAIN (ANALYZE, BUFFERS) SELECT * FROM orders WHERE user_id = 42;
+
+CREATE INDEX orders_user_id_idx ON orders (user_id);
+
+EXPLAIN (ANALYZE, BUFFERS) SELECT * FROM orders WHERE user_id = 42;
+EXPLAIN (ANALYZE, BUFFERS)
+SELECT * FROM orders WHERE user_id = 42 ORDER BY created_at DESC LIMIT 20;
+```
+
+For each plan, write down the scan node, the Buffers total, and whether
+there is a `Sort` node.
+
+<details><summary>Expected result</summary>
+
+- Before the index: `Seq Scan` (usually `Parallel Seq Scan` under `Gather`) with `Filter: (user_id = 42)` and `Rows Removed by Filter` ≈ 667k per process (`loops=3`), so ~2M rows checked to return ~20. Buffers ≈ 18,700, which is the whole table.
+- After: `Bitmap Heap Scan` on top of `Bitmap Index Scan on orders_user_id_idx` (an `Index Scan` is also possible) with `Index Cond: (user_id = 42)`. Buffers are in the **tens**: a few index pages plus about one heap page per matching row, because that user's ~20 orders are scattered across the table.
+- The `ORDER BY ... LIMIT 20` query still has a **`Sort`** node. The index finds the rows, but it isn't sorted by `created_at` within a user. Task 3 fixes that.
+
+</details>
+
+### Task 2 — Observe: the planner ignores your index, and it's right (easy)
+
+```sql
+SELECT status, count(*) FROM orders GROUP BY status;
+CREATE INDEX orders_status_idx ON orders (status);
+
+EXPLAIN (ANALYZE, BUFFERS) SELECT * FROM orders WHERE status = 'delivered';
+EXPLAIN (ANALYZE, BUFFERS) SELECT * FROM orders WHERE status = 'pending';
+
+SET enable_seqscan = off;   -- for experiments only, never in production
+EXPLAIN (ANALYZE, BUFFERS) SELECT * FROM orders WHERE status = 'delivered';
+RESET enable_seqscan;
+```
+
+Then build an index for the real use case, a "pending orders" queue, and
+compare sizes:
+
+```sql
+CREATE INDEX orders_pending_idx ON orders (created_at) WHERE status = 'pending';
+EXPLAIN SELECT * FROM orders WHERE status = 'pending' ORDER BY created_at LIMIT 50;
+SELECT indexrelname, pg_size_pretty(pg_relation_size(indexrelid))
+FROM pg_stat_user_indexes WHERE relname = 'orders';
+```
+
+<details><summary>Expected result</summary>
+
+- `delivered` (~90% of rows) → `Seq Scan`, even though the index exists. This is low selectivity (5.1).
+- `pending` (~1%) → `Index Scan` or `Bitmap Heap Scan` using `orders_status_idx`.
+- When forced with `enable_seqscan = off`, the `delivered` query uses the index but is **not faster**: about the same or slower, with extra index pages on top of reading every heap page anyway. On a laptop where the whole table is cached the gap is small. On a table much bigger than RAM, random heap access makes it far worse.
+- The queue query uses `Index Scan using orders_pending_idx` with no `Sort`. The partial index is a few hundred kB, while `orders_status_idx` is ~13 MB, because it only stores the 1% of rows you ever ask for.
+
+Clean up: `DROP INDEX orders_status_idx, orders_pending_idx;`
+
+</details>
+
+### Task 3 — Break it: wrong column order in a composite index (medium)
+
+A teammate wants to speed up the "recent orders of a user" endpoint (6.3)
+and reasons, "the query is about time, so `created_at` goes first":
+
+```sql
+DROP INDEX orders_user_id_idx;
+CREATE INDEX orders_created_user_idx ON orders (created_at, user_id);
+
+EXPLAIN (ANALYZE, BUFFERS)
+SELECT * FROM orders WHERE user_id = 42 ORDER BY created_at DESC LIMIT 20;
+```
+
+What does the plan look like? Why? Then fix it, and try **two** variants of
+the fix: `(user_id, created_at)` and `(user_id, created_at DESC)`.
+
+<details><summary>Solution</summary>
+
+Broken: `Seq Scan` + `Sort`, with Buffers ≈ the whole table. There is no
+`Index Cond: (user_id = 42)` anywhere. The index is sorted by `created_at`
+first, so the entries for user 42 are spread across the entire index. With
+no leading `user_id`, there's nothing to seek on (the leftmost-prefix rule,
+5.2).
+
+```sql
+DROP INDEX orders_created_user_idx;
+CREATE INDEX orders_user_created_idx ON orders (user_id, created_at);
+-- EXPLAIN again → Index Scan Backward using orders_user_created_idx
+--                 Index Cond: (user_id = 42), no Sort, Buffers in the tens or fewer
+```
+
+- `(user_id, created_at)`: `Index Scan Backward`. A B-tree can be read in either direction, so an ascending index serves `ORDER BY created_at DESC` just fine.
+- `(user_id, created_at DESC)`: a plain forward `Index Scan`. It performs the same here. `DESC` only matters for **mixed** directions, such as `ORDER BY a ASC, b DESC`.
+- Bonus: `(user_id, created_at)` also serves `WHERE user_id = ?` alone, so a separate `(user_id)` index would now be redundant write overhead.
+
+Keep `orders_user_created_idx` (drop the DESC variant if you created it).
+
+</details>
+
+### Task 4 — Break it: functions on an indexed column (medium)
+
+**4a. Case-insensitive login.**
+
+```sql
+CREATE INDEX users_email_idx ON users (email);
+EXPLAIN SELECT * FROM users WHERE lower(email) = 'user42@example.com';
+-- "it's slow, let's drop lower()":
+SELECT count(*) FROM users WHERE email = 'user42@example.com';
+```
+
+**4b. "Orders placed on a given day."**
+
+```sql
+CREATE INDEX orders_created_at_idx ON orders (created_at);
+EXPLAIN SELECT count(*) FROM orders WHERE created_at::date = current_date - 7;
+```
+
+Explain both plans, then fix each one. For 4b, also try
+`CREATE INDEX ON orders ((created_at::date));`. What happens, and why?
+
+<details><summary>Solution</summary>
+
+- 4a: `Seq Scan on users` with `Filter: (lower(email) = ...)`. The index stores `'User42@Example.com'`, not `lower(...)` of it. Dropping `lower()` gives an Index Scan and **0 rows**, which is fast but wrong.
+  - Fix 1, expression index: `CREATE INDEX users_lower_email_idx ON users (lower(email));`, then `ANALYZE users;`. The plan becomes `Index Scan using users_lower_email_idx`. Before `ANALYZE` the row estimate is a generic guess (we saw `rows=500`). Afterwards it's ~1, because statistics on index expressions are only gathered by `ANALYZE`.
+  - Fix 2, normalize on write: store `lower(email)` when inserting and query with a plain `email = $1` on the normal index. That's simpler, but it needs a data migration and every write path must normalize the same way.
+- 4b: `Seq Scan` with `Filter: ((created_at)::date = ...)` (5.2/6.2: the cast is on the column).
+  - Fix, rewrite as a half-open range: `WHERE created_at >= current_date - 7 AND created_at < current_date - 6` gives a `Bitmap Index Scan` / `Index Scan` (or `Index Only Scan`) on `orders_created_at_idx`.
+  - The expression index fails with `ERROR: functions in index expression must be marked IMMUTABLE`. Converting `timestamptz` to `date` depends on the session's `TimeZone` setting, so the same row could map to different dates. An index can't store a value that changes with a session setting. The range rewrite has the same timezone semantics and needs no extra index.
+
+Clean up: `DROP INDEX users_email_idx, orders_created_at_idx;`
+
+</details>
+
+### Task 5 — Break it: missing index on a foreign key (medium)
+
+Remove every index that starts with `user_id`, then delete 100 users who
+have **no** orders. Wrap it in a transaction so you can undo it:
+
+```sql
+DROP INDEX orders_user_created_idx;
+
+BEGIN;
+EXPLAIN (ANALYZE) DELETE FROM users WHERE id > 99900;
+ROLLBACK;
+```
+
+Look at the last lines of the output. Then add an index and run it again.
+
+<details><summary>Solution</summary>
+
+- Broken: the `Delete` itself is fast (`Index Scan using users_pkey`), but there is a line like `Trigger for constraint orders_user_id_fkey: time=5000 calls=100`, which means **seconds**. For each deleted user, PostgreSQL must check that no order still references it, and without an index on `orders.user_id` every check is a full scan of 2M rows. The plan of that internal check doesn't appear in the output. Only the trigger time does.
+- Fix: `CREATE INDEX orders_user_created_idx ON orders (user_id, created_at);` (or a plain `(user_id)` index), then rerun. The trigger time drops to around a millisecond. Any index whose **leading** column is `user_id` works.
+- Why it matters: PostgreSQL does not index the referencing column for you (7). This exact plan is what makes "delete account" endpoints or cleanup jobs time out, and while they run they hold row locks.
+
+</details>
+
+### Task 6 — Stretch: index-only scans and the visibility map (hard)
+
+Make sure `orders_user_created_idx` from the Task 5 fix exists.
+
+```sql
+EXPLAIN (ANALYZE, BUFFERS) SELECT created_at, total FROM orders WHERE user_id = 42;
+
+CREATE INDEX orders_user_created_cov_idx
+  ON orders (user_id, created_at) INCLUDE (total);
+EXPLAIN (ANALYZE, BUFFERS) SELECT created_at, total FROM orders WHERE user_id = 42;
+
+UPDATE orders SET total = total + 1 WHERE user_id = 42;
+EXPLAIN (ANALYZE, BUFFERS) SELECT created_at, total FROM orders WHERE user_id = 42;
+
+VACUUM orders;
+EXPLAIN (ANALYZE, BUFFERS) SELECT created_at, total FROM orders WHERE user_id = 42;
+```
+
+Track `Heap Fetches` and Buffers across the four runs.
+
+<details><summary>Expected result</summary>
+
+1. Without `INCLUDE`: `Bitmap Heap Scan` / `Index Scan`. `total` isn't in the index, so it has to visit about one heap page per row.
+2. With the covering index: `Index Only Scan`, `Heap Fetches: 0`, and only a handful of buffers.
+3. After the `UPDATE`: still `Index Only Scan`, but `Heap Fetches` > 0. The updated pages are no longer marked all-visible, so PostgreSQL has to visit the heap to check visibility (5.3). The old row versions' index entries are also still there until vacuum.
+4. After `VACUUM`: `Heap Fetches: 0` again.
+
+Takeaway: on a table with lots of updates, an "index-only" scan can quietly
+behave like a normal index scan if vacuum falls behind.
+
+</details>
+
+### Task 7 — Stretch: what indexes cost on writes (medium)
+
+```sql
+CREATE TABLE orders_bare  (LIKE orders);
+CREATE TABLE orders_heavy (LIKE orders);
+CREATE INDEX ON orders_heavy (user_id);
+CREATE INDEX ON orders_heavy (user_id, created_at);
+CREATE INDEX ON orders_heavy (status);
+CREATE INDEX ON orders_heavy (created_at);
+CREATE INDEX ON orders_heavy (total);
+
+INSERT INTO orders_bare  SELECT * FROM orders LIMIT 500000;
+INSERT INTO orders_heavy SELECT * FROM orders LIMIT 500000;
+
+SELECT relname, pg_size_pretty(pg_table_size(oid))   AS table_size,
+                pg_size_pretty(pg_indexes_size(oid)) AS index_size
+FROM pg_class WHERE relname IN ('orders_bare', 'orders_heavy');
+```
+
+<details><summary>Expected result</summary>
+
+The insert into `orders_heavy` is **several times slower** (in one test,
+~0.5 s vs ~4.5 s; your numbers will differ), and its five indexes take more
+space than the table itself (~59 MB of indexes vs ~37 MB of table). Every
+row is one heap write plus five B-tree inserts, each with its own WAL (4.5).
+Before adding an index, ask which query it serves. To find indexes nobody
+uses, check `pg_stat_user_indexes.idx_scan` after the workload has run for
+a while.
+
+</details>
+
+### Check your understanding
+
+1. In Task 1, why did the indexed lookup touch about one heap page per matching row instead of one page in total? What would change if the table were physically ordered by `user_id`?
+2. With an index on `(user_id, created_at)`, which of these can seek on the index: `WHERE created_at > now() - interval '1 day'`, `WHERE user_id = 7 AND status = 'pending'`, and `WHERE user_id = 7 ORDER BY created_at LIMIT 10`?
+3. Why can a `Seq Scan` be the *correct* plan for a table that has an index on the filtered column?
+4. You bulk-load 10M rows into a new table and immediately run a query. The plan looks absurd. What's the first thing you check?
+5. A migration adds `CREATE INDEX ON orders (user_id)` to a production table with 500M rows. What happens to the app while it runs, and what would you write instead?
+6. When would you *not* add an index, even though a query filters on that column?
+
+<details><summary>Answers</summary>
+
+1. The index only stores pointers (TIDs). Rows for one user were inserted at random times, so they sit on different heap pages and each needs its own page read. If the table were physically ordered by `user_id` (high correlation, which `CLUSTER` can produce once), a user's rows would share a few pages. This is also why the planner tracks per-column correlation in its statistics.
+2. Only the 2nd and 3rd. The 2nd seeks on `user_id` and filters `status` inside that range. The 3rd seeks on `user_id` and reads entries already sorted by `created_at`, so there's no Sort. The 1st has no condition on the leading column, so it can't seek. (PostgreSQL 18's skip scan can sometimes help when the leading column has few distinct values. `user_id` doesn't.)
+3. When the filter matches a large fraction of rows, or the table is small, reading every page sequentially once is cheaper than an index walk plus a heap page visit per row. The planner compares estimated costs, and an index is just one option it can choose.
+4. Statistics. Run `ANALYZE` (or `VACUUM ANALYZE`), because the planner may be estimating row counts from nothing. Autovacuum will analyze eventually, but not necessarily before your first query.
+5. Plain `CREATE INDEX` blocks writes (`INSERT`/`UPDATE`/`DELETE`) to the table for the whole build, possibly minutes to hours, so write requests pile up and time out. Use `CREATE INDEX CONCURRENTLY` outside a transaction block, and check for an `INVALID` index if it fails (7).
+6. When the column has low selectivity for the values you query, the table is tiny, the table is write-heavy and the query is rare or offline (an analytics job can scan), or an existing composite index already covers it as a leftmost prefix. Every index is paid for on every write (Task 7).
+
+</details>
+
+Clean up when you're done: `docker rm -f idx-lab`.
+
 ## References
 
 - PostgreSQL — Indexes: https://www.postgresql.org/docs/current/indexes.html

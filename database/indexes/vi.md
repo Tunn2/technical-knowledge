@@ -414,6 +414,302 @@ Nhớ ba câu này:
 3. **Planner mới là người quyết định; kiểm chứng bằng `EXPLAIN ANALYZE`,
    đừng dựa vào cảm giác.**
 
+## 12. Bài tập thực hành
+
+Mục tiêu: tận mắt thấy planner chuyển qua lại giữa Seq Scan và index scan,
+tự tái hiện những lỗi đánh index mà junior hay mắc nhất, rồi sửa từng lỗi.
+Thời gian: khoảng 1–2 giờ.
+
+### Setup
+
+```bash
+# không cần -p: mọi thứ đều chạy qua docker exec
+docker run --name idx-lab -e POSTGRES_PASSWORD=postgres -d postgres:17
+docker exec -it idx-lab psql -U postgres
+```
+
+```sql
+\timing on
+
+CREATE TABLE users (
+  id         bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  email      text        NOT NULL,
+  created_at timestamptz NOT NULL
+);
+
+CREATE TABLE orders (
+  id         bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  user_id    bigint      NOT NULL REFERENCES users (id),
+  status     text        NOT NULL,
+  total      numeric     NOT NULL,
+  created_at timestamptz NOT NULL
+);
+
+-- 100k users, mixed-case emails like real sign-up data
+INSERT INTO users (email, created_at)
+SELECT 'User' || i || '@Example.com', now() - random() * interval '730 days'
+FROM generate_series(1, 100000) AS i;
+
+-- 2M orders for users 1..90000 only (users 90001..100000 have no orders)
+-- status: ~90% delivered, ~9% cancelled, ~1% pending
+INSERT INTO orders (user_id, status, total, created_at)
+SELECT 1 + floor(random() * 90000)::bigint,
+       CASE WHEN r < 0.90 THEN 'delivered'
+            WHEN r < 0.99 THEN 'cancelled'
+            ELSE 'pending' END,
+       round((random() * 500)::numeric, 2),
+       now() - random() * interval '365 days'
+FROM (SELECT random() AS r FROM generate_series(1, 2000000)) AS s;
+
+VACUUM ANALYZE;   -- fresh statistics + visibility map; always do this after a bulk load
+```
+
+Load dữ liệu mất vài giây. `orders` nặng khoảng 146 MB, tức ~18.700 page
+8 KB (`SELECT pg_relation_size('orders') / 8192;`). Nhớ con số này, lát nữa
+sẽ dùng để so sánh.
+
+Trong suốt bài, dùng `EXPLAIN (ANALYZE, BUFFERS)`. Thời gian chạy mỗi máy
+một khác, nên hãy đánh giá dựa vào **loại node trong plan** và **Buffers**
+(số page phải chạm vào, `shared hit` + `read`), đừng nhìn mili-giây. Lưu ý
+`EXPLAIN ANALYZE` chạy statement thật chứ không chỉ ước tính.
+
+### Bài 1 — Quan sát: Seq Scan vs index lookup (dễ)
+
+```sql
+EXPLAIN (ANALYZE, BUFFERS) SELECT * FROM orders WHERE user_id = 42;
+
+CREATE INDEX orders_user_id_idx ON orders (user_id);
+
+EXPLAIN (ANALYZE, BUFFERS) SELECT * FROM orders WHERE user_id = 42;
+EXPLAIN (ANALYZE, BUFFERS)
+SELECT * FROM orders WHERE user_id = 42 ORDER BY created_at DESC LIMIT 20;
+```
+
+Với mỗi plan, ghi lại: node scan là gì, tổng Buffers bao nhiêu, và có node
+`Sort` hay không.
+
+<details><summary>Kết quả mong đợi</summary>
+
+- Trước khi có index: `Seq Scan` (thường là `Parallel Seq Scan` nằm dưới `Gather`) với `Filter: (user_id = 42)` và `Rows Removed by Filter` ≈ 667k mỗi process (`loops=3`). Nghĩa là phải kiểm tra ~2M row chỉ để trả về ~20 row. Buffers ≈ 18.700, tức đọc cả table.
+- Sau khi có index: `Bitmap Heap Scan` nằm trên `Bitmap Index Scan on orders_user_id_idx` (cũng có thể ra `Index Scan`) với `Index Cond: (user_id = 42)`. Buffers chỉ còn **vài chục**: vài page của index, cộng khoảng một heap page cho mỗi row khớp, vì ~20 order của user này nằm rải rác khắp table.
+- Query `ORDER BY ... LIMIT 20` vẫn còn node **`Sort`**. Index giúp tìm ra row, nhưng trong cùng một user thì nó không được sắp theo `created_at`. Bài 3 sẽ xử lý chuyện này.
+
+</details>
+
+### Bài 2 — Quan sát: planner bỏ qua index, và nó đúng (dễ)
+
+```sql
+SELECT status, count(*) FROM orders GROUP BY status;
+CREATE INDEX orders_status_idx ON orders (status);
+
+EXPLAIN (ANALYZE, BUFFERS) SELECT * FROM orders WHERE status = 'delivered';
+EXPLAIN (ANALYZE, BUFFERS) SELECT * FROM orders WHERE status = 'pending';
+
+SET enable_seqscan = off;   -- for experiments only, never in production
+EXPLAIN (ANALYZE, BUFFERS) SELECT * FROM orders WHERE status = 'delivered';
+RESET enable_seqscan;
+```
+
+Sau đó tạo một index cho đúng use case thật, là hàng đợi "pending orders",
+rồi so sánh kích thước:
+
+```sql
+CREATE INDEX orders_pending_idx ON orders (created_at) WHERE status = 'pending';
+EXPLAIN SELECT * FROM orders WHERE status = 'pending' ORDER BY created_at LIMIT 50;
+SELECT indexrelname, pg_size_pretty(pg_relation_size(indexrelid))
+FROM pg_stat_user_indexes WHERE relname = 'orders';
+```
+
+<details><summary>Kết quả mong đợi</summary>
+
+- `delivered` (~90% số row) → `Seq Scan`, dù index đã có sẵn. Đây chính là selectivity thấp (5.1).
+- `pending` (~1%) → `Index Scan` hoặc `Bitmap Heap Scan` dùng `orders_status_idx`.
+- Khi ép bằng `enable_seqscan = off`, query `delivered` dùng index nhưng **không nhanh hơn**, thậm chí ngang hoặc chậm hơn: vẫn phải đọc gần hết heap page, lại còn tốn thêm các page của index. Trên laptop, khi cả table nằm gọn trong cache thì chênh lệch nhỏ. Với table lớn hơn RAM nhiều thì random access vào heap làm mọi thứ tệ hơn hẳn.
+- Query hàng đợi dùng `Index Scan using orders_pending_idx` và không có `Sort`. Partial index chỉ vài trăm kB, trong khi `orders_status_idx` khoảng 13 MB, vì nó chỉ lưu đúng 1% row mà bạn thực sự query.
+
+Dọn dẹp: `DROP INDEX orders_status_idx, orders_pending_idx;`
+
+</details>
+
+### Bài 3 — Làm hỏng: sai thứ tự cột trong composite index (trung bình)
+
+Một đồng nghiệp muốn tăng tốc endpoint "đơn hàng gần đây của user" (6.3) và
+lập luận: "query xoay quanh thời gian, vậy `created_at` phải đứng đầu":
+
+```sql
+DROP INDEX orders_user_id_idx;
+CREATE INDEX orders_created_user_idx ON orders (created_at, user_id);
+
+EXPLAIN (ANALYZE, BUFFERS)
+SELECT * FROM orders WHERE user_id = 42 ORDER BY created_at DESC LIMIT 20;
+```
+
+Plan trông như thế nào, và tại sao? Sau đó sửa lại, thử **hai** cách:
+`(user_id, created_at)` và `(user_id, created_at DESC)`.
+
+<details><summary>Lời giải</summary>
+
+Bản lỗi: `Seq Scan` + `Sort`, Buffers ≈ cả table. Không hề có
+`Index Cond: (user_id = 42)`. Index được sắp theo `created_at` trước, nên
+các entry của user 42 nằm rải khắp index. Cột đầu không phải `user_id` thì
+không có gì để seek (quy tắc leftmost prefix, 5.2).
+
+```sql
+DROP INDEX orders_created_user_idx;
+CREATE INDEX orders_user_created_idx ON orders (user_id, created_at);
+-- EXPLAIN again → Index Scan Backward using orders_user_created_idx
+--                 Index Cond: (user_id = 42), no Sort, Buffers in the tens or fewer
+```
+
+- `(user_id, created_at)`: ra `Index Scan Backward`. B-tree đọc được theo cả hai chiều, nên index tăng dần vẫn phục vụ tốt `ORDER BY created_at DESC`.
+- `(user_id, created_at DESC)`: ra `Index Scan` đi xuôi bình thường, hiệu năng như nhau trong trường hợp này. `DESC` chỉ quan trọng khi sort **trộn chiều**, ví dụ `ORDER BY a ASC, b DESC`.
+- Thêm một điểm: `(user_id, created_at)` cũng phục vụ được `WHERE user_id = ?` đứng một mình, nên giờ một index `(user_id)` riêng sẽ chỉ là gánh nặng write thừa.
+
+Giữ lại `orders_user_created_idx` (nếu đã tạo bản DESC thì drop nó đi).
+
+</details>
+
+### Bài 4 — Làm hỏng: áp hàm lên cột có index (trung bình)
+
+**4a. Login không phân biệt hoa thường.**
+
+```sql
+CREATE INDEX users_email_idx ON users (email);
+EXPLAIN SELECT * FROM users WHERE lower(email) = 'user42@example.com';
+-- "it's slow, let's drop lower()":
+SELECT count(*) FROM users WHERE email = 'user42@example.com';
+```
+
+**4b. "Các đơn hàng đặt trong một ngày."**
+
+```sql
+CREATE INDEX orders_created_at_idx ON orders (created_at);
+EXPLAIN SELECT count(*) FROM orders WHERE created_at::date = current_date - 7;
+```
+
+Giải thích cả hai plan rồi sửa từng cái. Với 4b, thử thêm
+`CREATE INDEX ON orders ((created_at::date));`. Chuyện gì xảy ra, và tại sao?
+
+<details><summary>Lời giải</summary>
+
+- 4a: `Seq Scan on users` với `Filter: (lower(email) = ...)`. Index lưu `'User42@Example.com'` chứ không lưu `lower(...)` của nó. Bỏ `lower()` đi thì có Index Scan nhưng trả về **0 row**: nhanh nhưng sai.
+  - Cách 1, expression index: `CREATE INDEX users_lower_email_idx ON users (lower(email));` rồi `ANALYZE users;`. Plan chuyển thành `Index Scan using users_lower_email_idx`. Trước khi `ANALYZE`, số row ước tính chỉ là con số đoán chung chung (ở đây thấy `rows=500`). Sau đó nó còn ~1, vì statistics cho biểu thức trong index chỉ được thu thập khi chạy `ANALYZE`.
+  - Cách 2, chuẩn hoá lúc ghi: lưu sẵn `lower(email)` khi insert, rồi query bằng `email = $1` bình thường trên index thường. Đơn giản hơn, nhưng cần migrate dữ liệu cũ, và mọi đường ghi đều phải chuẩn hoá giống hệt nhau.
+- 4b: `Seq Scan` với `Filter: ((created_at)::date = ...)` (5.2/6.2: cast nằm trên cột).
+  - Cách sửa là viết lại thành range nửa mở: `WHERE created_at >= current_date - 7 AND created_at < current_date - 6`. Khi đó plan là `Bitmap Index Scan` / `Index Scan` (hoặc `Index Only Scan`) trên `orders_created_at_idx`.
+  - Expression index thì lỗi `ERROR: functions in index expression must be marked IMMUTABLE`. Đổi `timestamptz` sang `date` phụ thuộc vào setting `TimeZone` của session, nên cùng một row có thể ra những ngày khác nhau. Index không thể lưu một giá trị thay đổi theo setting của session. Cách viết range có cùng ngữ nghĩa về timezone mà không cần thêm index nào.
+
+Dọn dẹp: `DROP INDEX users_email_idx, orders_created_at_idx;`
+
+</details>
+
+### Bài 5 — Làm hỏng: thiếu index trên foreign key (trung bình)
+
+Xoá mọi index có cột đầu là `user_id`, rồi xoá 100 user **không có** order
+nào. Bọc trong transaction để có thể hoàn tác:
+
+```sql
+DROP INDEX orders_user_created_idx;
+
+BEGIN;
+EXPLAIN (ANALYZE) DELETE FROM users WHERE id > 99900;
+ROLLBACK;
+```
+
+Nhìn vào mấy dòng cuối của output. Sau đó thêm index và chạy lại.
+
+<details><summary>Lời giải</summary>
+
+- Bản lỗi: bản thân `Delete` chạy nhanh (`Index Scan using users_pkey`), nhưng có một dòng kiểu `Trigger for constraint orders_user_id_fkey: time=5000 calls=100`, tức là mất **vài giây**. Với mỗi user bị xoá, PostgreSQL phải kiểm tra xem còn order nào tham chiếu tới user đó không. Không có index trên `orders.user_id` thì mỗi lần kiểm tra là một lần full scan 2M row. Plan của lần kiểm tra nội bộ này không hiện ra trong output, chỉ có thời gian của trigger.
+- Cách sửa: `CREATE INDEX orders_user_created_idx ON orders (user_id, created_at);` (hoặc một index `(user_id)` đơn giản), rồi chạy lại. Thời gian trigger tụt xuống cỡ một mili-giây. Index nào có **cột đầu** là `user_id` cũng dùng được.
+- Vì sao quan trọng: PostgreSQL không tự đánh index cho cột tham chiếu (7). Chính plan này khiến endpoint "xoá tài khoản" hay các cleanup job bị timeout, và trong lúc chạy chúng còn giữ row lock.
+
+</details>
+
+### Bài 6 — Nâng cao: index-only scan và visibility map (khó)
+
+Đảm bảo `orders_user_created_idx` từ phần sửa ở Bài 5 đang tồn tại.
+
+```sql
+EXPLAIN (ANALYZE, BUFFERS) SELECT created_at, total FROM orders WHERE user_id = 42;
+
+CREATE INDEX orders_user_created_cov_idx
+  ON orders (user_id, created_at) INCLUDE (total);
+EXPLAIN (ANALYZE, BUFFERS) SELECT created_at, total FROM orders WHERE user_id = 42;
+
+UPDATE orders SET total = total + 1 WHERE user_id = 42;
+EXPLAIN (ANALYZE, BUFFERS) SELECT created_at, total FROM orders WHERE user_id = 42;
+
+VACUUM orders;
+EXPLAIN (ANALYZE, BUFFERS) SELECT created_at, total FROM orders WHERE user_id = 42;
+```
+
+Theo dõi `Heap Fetches` và Buffers qua cả bốn lần chạy.
+
+<details><summary>Kết quả mong đợi</summary>
+
+1. Chưa có `INCLUDE`: `Bitmap Heap Scan` / `Index Scan`. `total` không có trong index nên vẫn phải ghé khoảng một heap page cho mỗi row.
+2. Có covering index: `Index Only Scan`, `Heap Fetches: 0`, Buffers chỉ vài cái.
+3. Sau `UPDATE`: vẫn là `Index Only Scan` nhưng `Heap Fetches` > 0. Các page vừa bị update không còn được đánh dấu all-visible, nên PostgreSQL phải ghé heap để kiểm tra visibility (5.3). Entry index của các row version cũ cũng vẫn còn đó cho tới khi vacuum.
+4. Sau `VACUUM`: `Heap Fetches: 0` trở lại.
+
+Bài học: trên table bị update nhiều, nếu vacuum chạy không kịp thì một
+"index-only" scan có thể âm thầm hoạt động chẳng khác gì index scan thường.
+
+</details>
+
+### Bài 7 — Nâng cao: cái giá của index khi ghi (trung bình)
+
+```sql
+CREATE TABLE orders_bare  (LIKE orders);
+CREATE TABLE orders_heavy (LIKE orders);
+CREATE INDEX ON orders_heavy (user_id);
+CREATE INDEX ON orders_heavy (user_id, created_at);
+CREATE INDEX ON orders_heavy (status);
+CREATE INDEX ON orders_heavy (created_at);
+CREATE INDEX ON orders_heavy (total);
+
+INSERT INTO orders_bare  SELECT * FROM orders LIMIT 500000;
+INSERT INTO orders_heavy SELECT * FROM orders LIMIT 500000;
+
+SELECT relname, pg_size_pretty(pg_table_size(oid))   AS table_size,
+                pg_size_pretty(pg_indexes_size(oid)) AS index_size
+FROM pg_class WHERE relname IN ('orders_bare', 'orders_heavy');
+```
+
+<details><summary>Kết quả mong đợi</summary>
+
+Insert vào `orders_heavy` **chậm hơn vài lần** (một lần chạy thử ra ~0,5 s
+so với ~4,5 s; số của bạn sẽ khác), và năm index của nó chiếm nhiều chỗ hơn
+cả table (~59 MB index so với ~37 MB table). Mỗi row là một lần ghi heap
+cộng năm lần insert vào B-tree, lần nào cũng sinh WAL riêng (4.5). Trước khi
+thêm index, hãy hỏi nó phục vụ query nào. Muốn tìm index không ai dùng, xem
+`pg_stat_user_indexes.idx_scan` sau khi workload đã chạy một thời gian.
+
+</details>
+
+### Tự kiểm tra hiểu biết
+
+1. Ở Bài 1, tại sao lookup qua index phải chạm khoảng một heap page cho mỗi row khớp, thay vì chỉ một page tổng cộng? Nếu table được sắp xếp vật lý theo `user_id` thì sẽ khác gì?
+2. Với index `(user_id, created_at)`, query nào trong số này seek được trên index: `WHERE created_at > now() - interval '1 day'`, `WHERE user_id = 7 AND status = 'pending'`, và `WHERE user_id = 7 ORDER BY created_at LIMIT 10`?
+3. Tại sao `Seq Scan` có thể là plan *đúng* cho một table đã có index trên chính cột đang filter?
+4. Bạn bulk-load 10M row vào một table mới rồi chạy query ngay. Plan trông vô lý. Việc đầu tiên bạn kiểm tra là gì?
+5. Một migration thêm `CREATE INDEX ON orders (user_id)` vào table production có 500M row. Ứng dụng bị gì trong lúc nó chạy, và bạn sẽ viết lại thế nào?
+6. Khi nào bạn *không* thêm index, dù có query filter trên cột đó?
+
+<details><summary>Đáp án</summary>
+
+1. Index chỉ lưu con trỏ (TID). Các row của một user được insert vào những thời điểm ngẫu nhiên, nên nằm ở các heap page khác nhau, và mỗi row cần một lần đọc page riêng. Nếu table được sắp vật lý theo `user_id` (correlation cao, `CLUSTER` có thể tạo ra một lần), các row của một user sẽ chỉ nằm trong vài page. Đây cũng là lý do planner lưu correlation của từng cột trong statistics.
+2. Chỉ câu 2 và câu 3. Câu 2 seek theo `user_id` rồi lọc `status` trong khoảng đó. Câu 3 seek theo `user_id` và đọc các entry vốn đã sắp theo `created_at`, nên không cần Sort. Câu 1 không có điều kiện trên cột đầu nên không seek được. (Skip scan của PostgreSQL 18 đôi khi giúp được khi cột đầu có ít giá trị phân biệt, nhưng `user_id` thì không như vậy.)
+3. Khi filter khớp phần lớn số row, hoặc table nhỏ, thì đọc tuần tự mỗi page một lần rẻ hơn việc đi qua index rồi ghé một heap page cho mỗi row. Planner so sánh chi phí ước tính, và index chỉ là một trong các lựa chọn của nó.
+4. Statistics. Chạy `ANALYZE` (hoặc `VACUUM ANALYZE`), vì planner có thể đang ước tính số row mà không có dữ liệu gì. Autovacuum rồi cũng sẽ analyze, nhưng chưa chắc kịp trước query đầu tiên của bạn.
+5. `CREATE INDEX` thường chặn write (`INSERT`/`UPDATE`/`DELETE`) vào table trong suốt thời gian build, có thể mất vài phút tới vài giờ, nên request ghi bị dồn lại rồi timeout. Hãy dùng `CREATE INDEX CONCURRENTLY` bên ngoài transaction block, và nếu nó lỗi thì kiểm tra xem có index `INVALID` bị bỏ lại không (7).
+6. Khi cột có selectivity thấp với những giá trị bạn hay query, table rất nhỏ, table ghi nhiều còn query thì hiếm hoặc chạy offline (một analytics job cứ scan là được), hoặc đã có composite index phủ nó dưới dạng leftmost prefix. Index nào cũng phải trả giá ở mọi lần ghi (Bài 7).
+
+</details>
+
+Dọn dẹp khi xong: `docker rm -f idx-lab`.
+
 ## Tài liệu tham khảo
 
 - PostgreSQL — Indexes: https://www.postgresql.org/docs/current/indexes.html
