@@ -488,6 +488,397 @@ Remember these three sentences:
 2. **One RPC = one HTTP/2 stream; the result is in the trailers.**
 3. **Always set deadlines, and plan for request-level (L7) load balancing.**
 
+## 12. Practice assignment
+
+Goal: see a gRPC call on the wire with your own eyes, then reproduce the
+classic gRPC bugs (no deadline, wasted work after the client gave up, wrong
+status codes, "cleaning up" a `.proto`) and fix them. Time: ~1–2 hours.
+
+Tested with Node.js 22, `@grpc/grpc-js` 1.14 and `@grpc/proto-loader` 0.8.
+Error texts quoted below come from `@grpc/grpc-js`; other languages word
+them differently, but the status codes are the same.
+
+### Setup
+
+```bash
+mkdir grpc-lab && cd grpc-lab && npm init -y && npm i @grpc/grpc-js @grpc/proto-loader
+```
+
+`order.proto`:
+
+```proto
+syntax = "proto3";
+
+package shop.v1;
+
+service OrderService {
+  rpc GetOrder(GetOrderRequest) returns (Order);
+  rpc WatchOrderStatus(WatchRequest) returns (stream OrderStatus);
+}
+
+message GetOrderRequest { string order_id = 1; }
+message WatchRequest    { string order_id = 1; }
+
+message Order {
+  string id = 1;
+  string customer_id = 2;
+  int64 total_cents = 3;
+  OrderState state = 4;
+  string note = 6;
+}
+
+message OrderStatus {
+  string order_id = 1;
+  OrderState state = 2;
+}
+
+enum OrderState {
+  ORDER_STATE_UNSPECIFIED = 0;
+  ORDER_STATE_PENDING = 1;
+  ORDER_STATE_PAID = 2;
+  ORDER_STATE_CANCELLED = 3;
+}
+```
+
+`load.js` (shared loader, same options as section 6):
+
+```js
+const grpc = require('@grpc/grpc-js');
+const protoLoader = require('@grpc/proto-loader');
+function load(file = 'order.proto') {
+  const def = protoLoader.loadSync(file, { keepCase: true, longs: String, enums: String, defaults: true });
+  return grpc.loadPackageDefinition(def).shop.v1;
+}
+module.exports = { grpc, load };
+```
+
+`server.js`:
+
+```js
+const { grpc, load } = require('./load');
+const shop = load();
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const orders = new Map([
+  ['A1',  { id: 'A1',  customer_id: 'C9', total_cents: 4200, state: 'ORDER_STATE_PAID' }],
+  ['X9',  { id: 'X9',  customer_id: 'C7', total_cents: 990,  state: 'ORDER_STATE_CANCELLED' }],
+  ['BIG', { id: 'BIG', customer_id: 'C1', total_cents: 1,    state: 'ORDER_STATE_PAID', note: 'x'.repeat(5 * 1024 * 1024) }],
+]);
+
+const server = new grpc.Server();
+server.addService(shop.OrderService.service, {
+  async GetOrder(call, callback) {
+    const id = call.request.order_id;
+    console.log(`GetOrder(${JSON.stringify(id)})`);
+    if (id === 'SLOW') {
+      await sleep(3000);                       // pretend: slow DB query
+      console.log(`SLOW done, cancelled=${call.cancelled}, sending response`);
+      return callback(null, orders.get('A1'));
+    }
+    const order = orders.get(id);
+    if (!order) {
+      return callback({ code: grpc.status.NOT_FOUND, message: 'order not found' });
+    }
+    if (order.state === 'ORDER_STATE_CANCELLED') {
+      console.log('order is cancelled, hiding it');
+      return;
+    }
+    callback(null, order);
+  },
+
+  WatchOrderStatus(call) {
+    let n = 0;
+    const timer = setInterval(() => {
+      console.log(`stream: sending #${n + 1}`);
+      call.write({ order_id: call.request.order_id, state: 'ORDER_STATE_PENDING' });
+      if (++n === 3) { clearInterval(timer); call.end(); }
+    }, 1000);
+    call.on('cancelled', () => { console.log('stream: client cancelled'); clearInterval(timer); });
+  },
+});
+
+server.bindAsync('0.0.0.0:50051', grpc.ServerCredentials.createInsecure(), (err, port) => {
+  if (err) throw err;
+  console.log(`listening on ${port}`);
+});
+```
+
+`client.js` (usage: `node client.js <order_id> [deadline_ms]`):
+
+```js
+const { grpc, load } = require('./load');
+const shop = load();
+const client = new shop.OrderService(process.env.TARGET ?? 'localhost:50051', grpc.credentials.createInsecure());
+
+const id = process.argv[2] ?? 'A1';
+const deadlineMs = process.argv[3] ? Number(process.argv[3]) : undefined;
+const options = deadlineMs ? { deadline: Date.now() + deadlineMs } : {};
+
+const started = Date.now();
+client.GetOrder({ order_id: id }, options, (err, order) => {
+  const ms = Date.now() - started;
+  if (err) console.error(`${ms}ms`, grpc.status[err.code], err.code, err.details);
+  else console.log(`${ms}ms`, { ...order, note: `${order.note.length} chars` });
+  client.close();
+});
+```
+
+Run `node server.js` in terminal 1 and keep it open (restart it whenever you
+edit it). Use terminal 2 for everything else.
+
+### Task 1 — Observe a unary call on the wire (easy)
+
+```bash
+node client.js A1
+node client.js NOPE
+```
+
+Now bypass the gRPC library and speak raw HTTP/2 with `curl` (the macOS
+system curl supports `--http2-prior-knowledge`). Build the request frame by
+hand. These are exactly the bytes from section 4.4:
+
+```bash
+printf '\x00\x00\x00\x00\x04\x0a\x02\x41\x31' > a1.bin   # order_id = "A1"
+printf '\x00\x00\x00\x00\x04\x0a\x02\x5a\x5a' > zz.bin   # order_id = "ZZ"
+
+for f in a1 zz; do
+  curl -sv --http2-prior-knowledge -H 'content-type: application/grpc' -H 'te: trailers' \
+    --data-binary @$f.bin http://localhost:50051/shop.v1.OrderService/GetOrder \
+    -o $f.out 2>&1 | grep '^<'
+  xxd $f.out
+done
+```
+
+Answer before looking: what HTTP status does the "ZZ" (not found) call get?
+Where is `grpc-status`? Then decode `a1.out` byte by byte. Finally, call
+`/shop.v1.OrderService/Nope` the same way and note the `grpc-status`.
+
+<details><summary>Expected result</summary>
+
+- `node client.js A1` prints the order (`total_cents: '4200'` is a string because of `longs: String`). `NOPE` prints `NOT_FOUND 5 order not found`.
+- Both curl calls get **`HTTP/2 200`**.
+- A1: response headers, then the body, then trailers `grpc-status: 0` (grpc-js also sends `grpc-message: OK`).
+- ZZ: a **Trailers-Only** response. `grpc-status: 5` and `grpc-message: order%20not%20found` (percent-encoded) sit in the same header block as `:status 200`, and there is no body (`xxd` prints nothing).
+- `a1.out` is `00 | 00 00 00 0d | 0a 02 41 31 12 02 43 39 18 e8 20 20 02`: not compressed, 13-byte message; field 1 = "A1", field 2 = "C9", field 3 = varint `e8 20` = 4200, field 4 = 2 (`ORDER_STATE_PAID`). `note` is empty, so proto3 doesn't send it at all.
+- `Nope` returns `grpc-status: 12` (`UNIMPLEMENTED`), again with HTTP 200.
+
+</details>
+
+### Task 2 — Observe streaming and cancellation (easy)
+
+`watch.js`:
+
+```js
+const { grpc, load } = require('./load');
+const shop = load();
+const client = new shop.OrderService('localhost:50051', grpc.credentials.createInsecure());
+
+const cancelAfter = Number(process.argv[2] ?? 0);   // 0 = don't cancel
+const started = Date.now();
+const call = client.WatchOrderStatus({ order_id: 'A1' });
+call.on('data', (msg) => {
+  console.log(`${Date.now() - started}ms data`, msg);
+  if (cancelAfter && Date.now() - started >= cancelAfter) call.cancel();
+});
+call.on('error', (err) => console.log('error', grpc.status[err.code], err.details));
+call.on('status', (s) => console.log('status', grpc.status[s.code]));
+call.on('end', () => { console.log('end'); client.close(); });
+```
+
+Run `node watch.js`, then `node watch.js 1` (cancel after the first
+message). Compare the client output and the server log. Bonus: call
+`WatchOrderStatus` with the curl command from Task 1 and `xxd` the output.
+
+<details><summary>Expected result</summary>
+
+- `node watch.js`: three `data` lines about 1 s apart, then `status OK`, `end`.
+- `node watch.js 1`: one `data` line, then `error CANCELLED Cancelled on client`, `status CANCELLED`, `end`. The server log shows only `sending #1`, then `stream: client cancelled`. The cancellation (`RST_STREAM`) reached the server and the timer stopped.
+- In grpc-js 1.14 the server's `'cancelled'` event also fires when the stream closes after a normal finish, so you may see `client cancelled` after `#3` too. The real difference is that `#2` and `#3` are never sent.
+- With curl, the body is three length-prefixed messages back to back (`00 00000006 0a024131 1001` three times) on **one** HTTP/2 stream, followed by `grpc-status: 0`. Same framing as unary, just more messages (section 5.2).
+
+</details>
+
+### Task 3 — Break it: the call that never returns (medium)
+
+```bash
+node client.js X9
+```
+
+Wait 30 seconds. What happens? Read the handler: what is wrong? Then run
+`node client.js X9 1000`.
+
+<details><summary>Expected result</summary>
+
+- Without a deadline, the client **hangs forever**. The handler hits the cancelled-order branch, logs, and `return`s without calling `callback`. Nothing ever closes the stream, and gRPC has no default deadline (section 5.4). In production that is a request, a stream slot and maybe a user, all waiting forever.
+- With a deadline: `~1000ms DEADLINE_EXCEEDED 4 Deadline exceeded after 1.00…s,…` (grpc-js appends timing details to the message).
+- Two fixes, and you need both: (1) every handler path must finish the call, here `return callback({ code: grpc.status.NOT_FOUND, message: 'order not found' })`; (2) every client call sets a deadline, so a server bug can't hang the caller.
+
+</details>
+
+### Task 4 — Break it: the client gave up, the server didn't (medium)
+
+```bash
+node client.js SLOW 500
+```
+
+Watch the server log for the next 3 seconds. Then change the `SLOW` branch
+so the server stops working as soon as the client goes away.
+
+<details><summary>Solution</summary>
+
+The client gets `DEADLINE_EXCEEDED` after ~500 ms, but 3 s later the server
+still logs `SLOW done, cancelled=true, sending response`. It finished the
+"query" for nobody. The runtime knew (`call.cancelled` is `true`), but your
+code never checked.
+
+Fix: turn the `'cancelled'` event into an `AbortSignal` and pass it to the
+slow work. Many real clients accept a signal too, e.g. `fetch(url, { signal })`.
+
+```js
+const { setTimeout: sleep } = require('node:timers/promises');
+// ...
+if (id === 'SLOW') {
+  const ac = new AbortController();
+  call.on('cancelled', () => ac.abort());
+  try {
+    await sleep(3000, undefined, { signal: ac.signal });
+  } catch (e) {
+    if (e.name === 'AbortError') return console.log('SLOW aborted early');
+    throw e;
+  }
+  return callback(null, orders.get('A1'));
+}
+```
+
+The server now logs `SLOW aborted early` right after the deadline. For
+cheaper cases, checking `if (call.cancelled) return;` between steps is
+enough.
+
+</details>
+
+### Task 5 — Break it: everything is `UNKNOWN` (medium)
+
+In `server.js`, replace the not-found line with the "obvious" version a
+Node developer would write, restart the server, and run
+`node client.js NOPE`. Then try a plain `throw` (version B), restart, and run
+`node client.js NOPE` followed by `node client.js A1`.
+
+```js
+if (!order) return callback(new Error('order not found'));   // version A
+if (!order) throw new Error('order not found');              // version B
+```
+
+What does the client get each time? What happened to the server in B? Why
+does the status code matter beyond the log line?
+
+<details><summary>Expected result</summary>
+
+- Version A: `UNKNOWN 2 order not found`. An `Error` without a `code` becomes `UNKNOWN`.
+- Version B: `UNAVAILABLE 14 Connection dropped`, and the **server process dies**. `GetOrder` is `async`, so the `throw` becomes a rejected promise that nobody handles, and Node exits on unhandled rejections by default (since Node 15). The next call (`A1`) fails with `UNAVAILABLE … ECONNREFUSED`. One bad order ID took the service down for everyone. (In a non-`async` handler, grpc-js 1.14 catches a synchronous `throw` and returns `UNKNOWN 2 Unknown error`. You lose your message, but the server survives.)
+- Why the code matters: callers branch on the **code**, not the text. A gateway can't map `UNKNOWN` to HTTP 404, alerts fire on "server errors" that are really client mistakes, and a retry policy can't tell "retry" (`UNAVAILABLE`) from "never retry" (`NOT_FOUND`, `INVALID_ARGUMENT`). Map domain errors to the right code (sections 5.6 and 10), and wrap `async` handlers in a `try/catch` that calls `callback` with a proper status.
+
+</details>
+
+### Task 6 — Break it: "cleaning up" the `.proto` (medium)
+
+A teammate edits the client's copy of the contract. Make two copies:
+
+```bash
+sed 's/message GetOrderRequest { string order_id = 1; }/message GetOrderRequest { string order_id = 2; }/' order.proto > renumbered.proto
+sed 's/message GetOrderRequest { string order_id = 1; }/message GetOrderRequest { string id = 1; }/' order.proto > renamed.proto
+```
+
+In `client.js`, change `load()` to `load('renumbered.proto')` and run
+`node client.js A1`. Then use `load('renamed.proto')` and send
+`{ id: id }` instead of `{ order_id: id }`. Predict each result first.
+
+<details><summary>Expected result</summary>
+
+- Renumbered: `NOT_FOUND 5 order not found`, and the server logs `GetOrder("")`. The client sent field **2**. The server only knows field 1, skips 2 as an unknown field, and sees the default empty string. No decode error, just silently wrong data.
+- Renamed: works and returns order A1. Names are not on the wire, only the number `1` (section 4.4).
+- Lesson: field numbers are the contract. Never change or reuse them, `reserved` removed ones, and let CI catch it (`buf breaking`).
+
+</details>
+
+### Task 7 — Stretch: deadline propagation (hard)
+
+Use the original `SLOW` branch from Setup (without the Task 4 fix) so the
+difference is easy to see. Add a gateway on port 50052 that forwards
+`GetOrder` to the orders service.
+
+`gateway.js`:
+
+```js
+const { grpc, load } = require('./load');
+const shop = load();
+const orders = new shop.OrderService('localhost:50051', grpc.credentials.createInsecure());
+const PROPAGATE = process.env.PROPAGATE === '1';
+
+const server = new grpc.Server();
+server.addService(shop.OrderService.service, {
+  GetOrder(call, callback) {
+    const started = Date.now();
+    const opts = PROPAGATE ? { deadline: call.getDeadline() } : {};
+    orders.GetOrder(call.request, opts, (err, order) => {
+      console.log(`gateway: downstream answered after ${Date.now() - started}ms`, err ? grpc.status[err.code] : 'OK');
+      callback(err, order);
+    });
+  },
+  WatchOrderStatus(call) { call.end(); },
+});
+server.bindAsync('0.0.0.0:50052', grpc.ServerCredentials.createInsecure(), (err) => {
+  if (err) throw err;
+  console.log(`gateway on 50052, PROPAGATE=${PROPAGATE}`);
+});
+```
+
+Run `node gateway.js` in a third terminal, then
+`TARGET=localhost:50052 node client.js SLOW 500`. Restart the gateway with
+`PROPAGATE=1 node gateway.js` and repeat. Compare the logs of all three
+processes.
+
+<details><summary>Expected result</summary>
+
+- Without propagation: the client fails at ~500 ms, but the gateway's downstream call has **no deadline**. The orders server logs `SLOW done, cancelled=false`, and the gateway logs `downstream answered after ~3000ms OK`. Every hop keeps working for a caller who left long ago.
+- With `PROPAGATE=1`: `call.getDeadline()` hands the client's absolute deadline to the downstream call. The gateway logs `downstream answered after ~490ms DEADLINE_EXCEEDED`, and the orders server now logs `cancelled=true`. The whole chain gives up together (section 5.4).
+- In real services, keep a little of the budget for your own work, and never *extend* the deadline you received.
+
+</details>
+
+### Task 8 — Stretch: the 4 MB limit (easy)
+
+Run `node client.js BIG`. Its `note` field is 5 MiB.
+
+<details><summary>Expected result</summary>
+
+`RESOURCE_EXHAUSTED 8 Received message larger than max (5242898 vs 4194304)`.
+The server sent it happily, but the **receiver** rejected it: grpc-js
+defaults to a 4 MiB max receive size (section 7). You *can* raise it with the
+client channel option `'grpc.max_receive_message_length'`, but the better fix
+for big payloads is paging or a streaming RPC that sends chunks.
+
+</details>
+
+### Check your understanding
+
+1. A monitoring dashboard counts HTTP 5xx responses from your gRPC services and shows 0 errors. Why is that number meaningless?
+2. A `CreateOrder` call fails with `DEADLINE_EXCEEDED`. Was the order created? What does that mean for retries?
+3. Renaming a field was fine in Task 6. Why is reusing the number of a removed field dangerous, even with the same type?
+4. You run 3 replicas behind a Kubernetes `ClusterIP` Service, and one pod gets almost all the gRPC traffic. Why?
+5. Why is creating a new client (channel) for every incoming request a bad idea?
+6. When would you *not* choose gRPC for a new API?
+
+<details><summary>Answers</summary>
+
+1. gRPC failures normally travel as HTTP 200 with a non-zero `grpc-status` in the trailers (Task 1). Count `grpc-status` (e.g. from interceptor metrics), not `:status`.
+2. You don't know. The deadline only means the client stopped waiting. The server may have committed the order just before or after, or not at all. Blind retries can create duplicates, so make the method idempotent (e.g. a client-generated request ID, see [Idempotency](../../distributed-systems/idempotency/en.md)) before you retry it.
+3. Old clients and stored messages still use that number with the old meaning. A new reader decodes them into the new field without any error, which gives you silently wrong data. That's why removed numbers are `reserved`.
+4. `ClusterIP` balances at L4: it picks a pod per TCP **connection**. A gRPC client keeps one long-lived HTTP/2 connection and multiplexes every RPC over it, so all of that client's requests land on one pod. Use client-side LB with a headless Service, or an L7 proxy or mesh (section 7).
+5. A channel does name resolution, TCP (and TLS) handshakes and HTTP/2 setup, and it is designed to be long-lived and shared (section 5.3). One per request adds latency and connection churn and throws away multiplexing. Create it once at startup and reuse it.
+6. When the consumers are browsers or third parties (they'd need gRPC-Web plus a proxy), when you want HTTP caching or a CDN, when some hop doesn't support HTTP/2 end to end, or when the work is fire-and-forget and a queue fits better (section 10).
+
+</details>
+
 ## References
 
 - gRPC over HTTP/2 spec: https://github.com/grpc/grpc/blob/master/doc/PROTOCOL-HTTP2.md

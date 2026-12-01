@@ -487,6 +487,395 @@ Nhớ ba câu này:
 2. **Một RPC = một HTTP/2 stream; kết quả nằm trong trailers.**
 3. **Luôn đặt deadline, và lên kế hoạch load balancing theo request (L7).**
 
+## 12. Bài tập thực hành
+
+Mục tiêu: tận mắt nhìn một gRPC call trên wire, rồi tự tái hiện những bug
+gRPC kinh điển (không có deadline, client bỏ đi mà server vẫn làm tiếp, sai
+status code, "dọn dẹp" file `.proto`) và sửa chúng. Thời gian: khoảng 1–2 giờ.
+
+Đã chạy thử với Node.js 22, `@grpc/grpc-js` 1.14 và `@grpc/proto-loader` 0.8.
+Các câu báo lỗi trích bên dưới là của `@grpc/grpc-js`; ngôn ngữ khác sẽ viết
+khác đi, nhưng status code thì giống nhau.
+
+### Setup
+
+```bash
+mkdir grpc-lab && cd grpc-lab && npm init -y && npm i @grpc/grpc-js @grpc/proto-loader
+```
+
+`order.proto`:
+
+```proto
+syntax = "proto3";
+
+package shop.v1;
+
+service OrderService {
+  rpc GetOrder(GetOrderRequest) returns (Order);
+  rpc WatchOrderStatus(WatchRequest) returns (stream OrderStatus);
+}
+
+message GetOrderRequest { string order_id = 1; }
+message WatchRequest    { string order_id = 1; }
+
+message Order {
+  string id = 1;
+  string customer_id = 2;
+  int64 total_cents = 3;
+  OrderState state = 4;
+  string note = 6;
+}
+
+message OrderStatus {
+  string order_id = 1;
+  OrderState state = 2;
+}
+
+enum OrderState {
+  ORDER_STATE_UNSPECIFIED = 0;
+  ORDER_STATE_PENDING = 1;
+  ORDER_STATE_PAID = 2;
+  ORDER_STATE_CANCELLED = 3;
+}
+```
+
+`load.js` (loader dùng chung, cùng option với mục 6):
+
+```js
+const grpc = require('@grpc/grpc-js');
+const protoLoader = require('@grpc/proto-loader');
+function load(file = 'order.proto') {
+  const def = protoLoader.loadSync(file, { keepCase: true, longs: String, enums: String, defaults: true });
+  return grpc.loadPackageDefinition(def).shop.v1;
+}
+module.exports = { grpc, load };
+```
+
+`server.js`:
+
+```js
+const { grpc, load } = require('./load');
+const shop = load();
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const orders = new Map([
+  ['A1',  { id: 'A1',  customer_id: 'C9', total_cents: 4200, state: 'ORDER_STATE_PAID' }],
+  ['X9',  { id: 'X9',  customer_id: 'C7', total_cents: 990,  state: 'ORDER_STATE_CANCELLED' }],
+  ['BIG', { id: 'BIG', customer_id: 'C1', total_cents: 1,    state: 'ORDER_STATE_PAID', note: 'x'.repeat(5 * 1024 * 1024) }],
+]);
+
+const server = new grpc.Server();
+server.addService(shop.OrderService.service, {
+  async GetOrder(call, callback) {
+    const id = call.request.order_id;
+    console.log(`GetOrder(${JSON.stringify(id)})`);
+    if (id === 'SLOW') {
+      await sleep(3000);                       // pretend: slow DB query
+      console.log(`SLOW done, cancelled=${call.cancelled}, sending response`);
+      return callback(null, orders.get('A1'));
+    }
+    const order = orders.get(id);
+    if (!order) {
+      return callback({ code: grpc.status.NOT_FOUND, message: 'order not found' });
+    }
+    if (order.state === 'ORDER_STATE_CANCELLED') {
+      console.log('order is cancelled, hiding it');
+      return;
+    }
+    callback(null, order);
+  },
+
+  WatchOrderStatus(call) {
+    let n = 0;
+    const timer = setInterval(() => {
+      console.log(`stream: sending #${n + 1}`);
+      call.write({ order_id: call.request.order_id, state: 'ORDER_STATE_PENDING' });
+      if (++n === 3) { clearInterval(timer); call.end(); }
+    }, 1000);
+    call.on('cancelled', () => { console.log('stream: client cancelled'); clearInterval(timer); });
+  },
+});
+
+server.bindAsync('0.0.0.0:50051', grpc.ServerCredentials.createInsecure(), (err, port) => {
+  if (err) throw err;
+  console.log(`listening on ${port}`);
+});
+```
+
+`client.js` (cách dùng: `node client.js <order_id> [deadline_ms]`):
+
+```js
+const { grpc, load } = require('./load');
+const shop = load();
+const client = new shop.OrderService(process.env.TARGET ?? 'localhost:50051', grpc.credentials.createInsecure());
+
+const id = process.argv[2] ?? 'A1';
+const deadlineMs = process.argv[3] ? Number(process.argv[3]) : undefined;
+const options = deadlineMs ? { deadline: Date.now() + deadlineMs } : {};
+
+const started = Date.now();
+client.GetOrder({ order_id: id }, options, (err, order) => {
+  const ms = Date.now() - started;
+  if (err) console.error(`${ms}ms`, grpc.status[err.code], err.code, err.details);
+  else console.log(`${ms}ms`, { ...order, note: `${order.note.length} chars` });
+  client.close();
+});
+```
+
+Chạy `node server.js` ở terminal 1 và để nguyên đó (mỗi lần sửa code thì
+restart lại). Mọi thứ còn lại làm ở terminal 2.
+
+### Task 1 — Quan sát một unary call trên wire (dễ)
+
+```bash
+node client.js A1
+node client.js NOPE
+```
+
+Giờ bỏ qua thư viện gRPC, nói chuyện HTTP/2 trực tiếp bằng `curl` (curl có
+sẵn trên macOS hỗ trợ `--http2-prior-knowledge`). Tự tay ghép request frame,
+đúng y các byte ở mục 4.4:
+
+```bash
+printf '\x00\x00\x00\x00\x04\x0a\x02\x41\x31' > a1.bin   # order_id = "A1"
+printf '\x00\x00\x00\x00\x04\x0a\x02\x5a\x5a' > zz.bin   # order_id = "ZZ"
+
+for f in a1 zz; do
+  curl -sv --http2-prior-knowledge -H 'content-type: application/grpc' -H 'te: trailers' \
+    --data-binary @$f.bin http://localhost:50051/shop.v1.OrderService/GetOrder \
+    -o $f.out 2>&1 | grep '^<'
+  xxd $f.out
+done
+```
+
+Đoán trước khi xem: call "ZZ" (không tồn tại) nhận HTTP status gì?
+`grpc-status` nằm ở đâu? Sau đó giải mã `a1.out` từng byte một. Cuối cùng,
+gọi `/shop.v1.OrderService/Nope` theo cùng cách và ghi lại `grpc-status`.
+
+<details><summary>Kết quả mong đợi</summary>
+
+- `node client.js A1` in ra order (`total_cents: '4200'` là string vì option `longs: String`). `NOPE` in ra `NOT_FOUND 5 order not found`.
+- Cả hai lệnh curl đều nhận **`HTTP/2 200`**.
+- A1: response headers, rồi body, rồi trailers `grpc-status: 0` (grpc-js gửi kèm cả `grpc-message: OK`).
+- ZZ: một response **Trailers-Only**. `grpc-status: 5` và `grpc-message: order%20not%20found` (đã percent-encode) nằm chung một header block với `:status 200`, không có body (`xxd` không in gì).
+- `a1.out` là `00 | 00 00 00 0d | 0a 02 41 31 12 02 43 39 18 e8 20 20 02`: không nén, message dài 13 byte; field 1 = "A1", field 2 = "C9", field 3 = varint `e8 20` = 4200, field 4 = 2 (`ORDER_STATE_PAID`). `note` rỗng nên proto3 không gửi field đó luôn.
+- `Nope` trả về `grpc-status: 12` (`UNIMPLEMENTED`), vẫn với HTTP 200.
+
+</details>
+
+### Task 2 — Quan sát streaming và cancellation (dễ)
+
+`watch.js`:
+
+```js
+const { grpc, load } = require('./load');
+const shop = load();
+const client = new shop.OrderService('localhost:50051', grpc.credentials.createInsecure());
+
+const cancelAfter = Number(process.argv[2] ?? 0);   // 0 = don't cancel
+const started = Date.now();
+const call = client.WatchOrderStatus({ order_id: 'A1' });
+call.on('data', (msg) => {
+  console.log(`${Date.now() - started}ms data`, msg);
+  if (cancelAfter && Date.now() - started >= cancelAfter) call.cancel();
+});
+call.on('error', (err) => console.log('error', grpc.status[err.code], err.details));
+call.on('status', (s) => console.log('status', grpc.status[s.code]));
+call.on('end', () => { console.log('end'); client.close(); });
+```
+
+Chạy `node watch.js`, rồi `node watch.js 1` (cancel sau message đầu tiên).
+So sánh output của client với log của server. Thêm: gọi `WatchOrderStatus`
+bằng lệnh curl ở Task 1 rồi `xxd` output.
+
+<details><summary>Kết quả mong đợi</summary>
+
+- `node watch.js`: ba dòng `data` cách nhau khoảng 1 giây, rồi `status OK`, `end`.
+- `node watch.js 1`: một dòng `data`, rồi `error CANCELLED Cancelled on client`, `status CANCELLED`, `end`. Log server chỉ có `sending #1`, rồi `stream: client cancelled`. Tín hiệu cancel (`RST_STREAM`) đã tới server và timer dừng lại.
+- Ở grpc-js 1.14, event `'cancelled'` phía server cũng bắn ra khi stream đóng sau khi kết thúc bình thường, nên có thể bạn thấy `client cancelled` cả sau `#3`. Khác biệt thật sự là `#2` và `#3` không bao giờ được gửi.
+- Với curl, body là ba message có length prefix nối liền nhau (`00 00000006 0a024131 1001` ba lần) trên **một** HTTP/2 stream, theo sau là `grpc-status: 0`. Framing y như unary, chỉ là nhiều message hơn (mục 5.2).
+
+</details>
+
+### Task 3 — Làm hỏng: call không bao giờ trả về (trung bình)
+
+```bash
+node client.js X9
+```
+
+Chờ 30 giây. Chuyện gì xảy ra? Đọc lại handler: sai ở đâu? Sau đó chạy
+`node client.js X9 1000`.
+
+<details><summary>Kết quả mong đợi</summary>
+
+- Không có deadline, client **treo mãi mãi**. Handler rơi vào nhánh order đã huỷ, log ra rồi `return` mà không gọi `callback`. Không ai đóng stream cả, và gRPC không có deadline mặc định (mục 5.4). Trên production, đó là một request, một stream slot và có thể cả một user ngồi chờ mãi.
+- Có deadline: `~1000ms DEADLINE_EXCEEDED 4 Deadline exceeded after 1.00…s,…` (grpc-js nối thêm thông tin timing vào message).
+- Cần cả hai cách sửa: (1) mọi nhánh của handler đều phải kết thúc call, ở đây là `return callback({ code: grpc.status.NOT_FOUND, message: 'order not found' })`; (2) mọi call phía client đều đặt deadline, để bug phía server không làm treo bên gọi.
+
+</details>
+
+### Task 4 — Làm hỏng: client bỏ cuộc, server thì không (trung bình)
+
+```bash
+node client.js SLOW 500
+```
+
+Theo dõi log server trong 3 giây tiếp theo. Sau đó sửa nhánh `SLOW` để
+server dừng việc ngay khi client bỏ đi.
+
+<details><summary>Lời giải</summary>
+
+Client nhận `DEADLINE_EXCEEDED` sau khoảng 500 ms, nhưng 3 giây sau server
+vẫn log `SLOW done, cancelled=true, sending response`. Nó chạy xong "query"
+cho… không ai cả. Runtime biết rõ (`call.cancelled` là `true`), chỉ là code
+của bạn không hề kiểm tra.
+
+Cách sửa: biến event `'cancelled'` thành một `AbortSignal` rồi truyền xuống
+phần việc chậm. Nhiều client thật cũng nhận signal, ví dụ `fetch(url, { signal })`.
+
+```js
+const { setTimeout: sleep } = require('node:timers/promises');
+// ...
+if (id === 'SLOW') {
+  const ac = new AbortController();
+  call.on('cancelled', () => ac.abort());
+  try {
+    await sleep(3000, undefined, { signal: ac.signal });
+  } catch (e) {
+    if (e.name === 'AbortError') return console.log('SLOW aborted early');
+    throw e;
+  }
+  return callback(null, orders.get('A1'));
+}
+```
+
+Giờ server log `SLOW aborted early` ngay sau deadline. Với những việc nhẹ
+hơn, chỉ cần kiểm tra `if (call.cancelled) return;` giữa các bước là đủ.
+
+</details>
+
+### Task 5 — Làm hỏng: cái gì cũng thành `UNKNOWN` (trung bình)
+
+Trong `server.js`, thay dòng not-found bằng phiên bản "hiển nhiên" mà dev
+Node hay viết, restart server rồi chạy `node client.js NOPE`. Sau đó thử
+`throw` thẳng (phiên bản B), restart, chạy `node client.js NOPE` rồi
+`node client.js A1`.
+
+```js
+if (!order) return callback(new Error('order not found'));   // version A
+if (!order) throw new Error('order not found');              // version B
+```
+
+Mỗi lần client nhận được gì? Server ở phiên bản B bị sao? Vì sao status code
+quan trọng hơn chỉ một dòng log?
+
+<details><summary>Kết quả mong đợi</summary>
+
+- Phiên bản A: `UNKNOWN 2 order not found`. Một `Error` không có `code` sẽ thành `UNKNOWN`.
+- Phiên bản B: `UNAVAILABLE 14 Connection dropped`, và **process server chết luôn**. `GetOrder` là hàm `async`, nên `throw` biến thành một promise bị reject mà không ai handle, và mặc định Node thoát khi có unhandled rejection (từ Node 15). Call tiếp theo (`A1`) fail với `UNAVAILABLE … ECONNREFUSED`. Chỉ một order ID sai đã đánh sập service cho tất cả mọi người. (Trong handler không phải `async`, grpc-js 1.14 bắt được `throw` đồng bộ và trả về `UNKNOWN 2 Unknown error`. Mất message của bạn, nhưng server sống.)
+- Vì sao code quan trọng: bên gọi rẽ nhánh theo **code**, không theo text. Gateway không thể map `UNKNOWN` sang HTTP 404, alert bắn ra vì "lỗi server" mà thật ra là lỗi của client, và retry policy không phân biệt được "nên retry" (`UNAVAILABLE`) với "đừng bao giờ retry" (`NOT_FOUND`, `INVALID_ARGUMENT`). Hãy map lỗi nghiệp vụ sang đúng code (mục 5.6 và 10), và bọc handler `async` trong `try/catch` gọi `callback` với status phù hợp.
+
+</details>
+
+### Task 6 — Làm hỏng: "dọn dẹp" file `.proto` (trung bình)
+
+Một đồng đội sửa bản contract phía client. Tạo hai bản:
+
+```bash
+sed 's/message GetOrderRequest { string order_id = 1; }/message GetOrderRequest { string order_id = 2; }/' order.proto > renumbered.proto
+sed 's/message GetOrderRequest { string order_id = 1; }/message GetOrderRequest { string id = 1; }/' order.proto > renamed.proto
+```
+
+Trong `client.js`, đổi `load()` thành `load('renumbered.proto')` rồi chạy
+`node client.js A1`. Sau đó dùng `load('renamed.proto')` và gửi `{ id: id }`
+thay cho `{ order_id: id }`. Đoán kết quả trước khi chạy.
+
+<details><summary>Kết quả mong đợi</summary>
+
+- Renumbered: `NOT_FOUND 5 order not found`, và server log `GetOrder("")`. Client gửi field **2**. Server chỉ biết field 1, bỏ qua field 2 như một unknown field, và thấy giá trị mặc định là string rỗng. Không có lỗi decode nào, chỉ có dữ liệu sai một cách âm thầm.
+- Renamed: chạy bình thường, trả về order A1. Tên field không có trên wire, chỉ có số `1` (mục 4.4).
+- Bài học: field number mới là contract. Đừng bao giờ đổi hay dùng lại chúng, `reserved` những số đã xoá, và để CI bắt lỗi (`buf breaking`).
+
+</details>
+
+### Task 7 — Nâng cao: truyền deadline xuống downstream (khó)
+
+Dùng nhánh `SLOW` gốc trong Setup (chưa áp dụng cách sửa ở Task 4) để dễ
+thấy khác biệt. Thêm một gateway ở port 50052, forward `GetOrder` sang
+orders service.
+
+`gateway.js`:
+
+```js
+const { grpc, load } = require('./load');
+const shop = load();
+const orders = new shop.OrderService('localhost:50051', grpc.credentials.createInsecure());
+const PROPAGATE = process.env.PROPAGATE === '1';
+
+const server = new grpc.Server();
+server.addService(shop.OrderService.service, {
+  GetOrder(call, callback) {
+    const started = Date.now();
+    const opts = PROPAGATE ? { deadline: call.getDeadline() } : {};
+    orders.GetOrder(call.request, opts, (err, order) => {
+      console.log(`gateway: downstream answered after ${Date.now() - started}ms`, err ? grpc.status[err.code] : 'OK');
+      callback(err, order);
+    });
+  },
+  WatchOrderStatus(call) { call.end(); },
+});
+server.bindAsync('0.0.0.0:50052', grpc.ServerCredentials.createInsecure(), (err) => {
+  if (err) throw err;
+  console.log(`gateway on 50052, PROPAGATE=${PROPAGATE}`);
+});
+```
+
+Chạy `node gateway.js` ở terminal thứ ba, rồi
+`TARGET=localhost:50052 node client.js SLOW 500`. Restart gateway với
+`PROPAGATE=1 node gateway.js` và làm lại. So sánh log của cả ba process.
+
+<details><summary>Kết quả mong đợi</summary>
+
+- Không propagate: client fail ở khoảng 500 ms, nhưng call xuống downstream của gateway **không có deadline**. Orders server log `SLOW done, cancelled=false`, còn gateway log `downstream answered after ~3000ms OK`. Mọi hop vẫn cặm cụi làm cho một caller đã bỏ đi từ lâu.
+- Với `PROPAGATE=1`: `call.getDeadline()` chuyển deadline tuyệt đối của client xuống call downstream. Gateway log `downstream answered after ~490ms DEADLINE_EXCEEDED`, và orders server giờ log `cancelled=true`. Cả chuỗi cùng bỏ cuộc một lúc (mục 5.4).
+- Trong service thật, hãy chừa lại một ít thời gian cho phần việc của chính mình, và đừng bao giờ *kéo dài* deadline nhận được.
+
+</details>
+
+### Task 8 — Nâng cao: giới hạn 4 MB (dễ)
+
+Chạy `node client.js BIG`. Field `note` của nó dài 5 MiB.
+
+<details><summary>Kết quả mong đợi</summary>
+
+`RESOURCE_EXHAUSTED 8 Received message larger than max (5242898 vs 4194304)`.
+Server gửi đi vô tư, nhưng **bên nhận** từ chối: grpc-js mặc định giới hạn
+receive message ở 4 MiB (mục 7). Bạn *có thể* nâng giới hạn bằng channel
+option `'grpc.max_receive_message_length'` phía client, nhưng với payload lớn
+thì cách sửa tốt hơn là phân trang hoặc dùng streaming RPC gửi từng chunk.
+
+</details>
+
+### Tự kiểm tra hiểu biết
+
+1. Dashboard monitoring đếm số response HTTP 5xx từ các gRPC service và hiển thị 0 lỗi. Vì sao con số đó vô nghĩa?
+2. Một call `CreateOrder` fail với `DEADLINE_EXCEEDED`. Order đã được tạo chưa? Điều đó ảnh hưởng gì tới việc retry?
+3. Đổi tên field ở Task 6 thì không sao. Vì sao dùng lại number của một field đã xoá lại nguy hiểm, kể cả khi cùng kiểu dữ liệu?
+4. Bạn chạy 3 replica sau một Kubernetes Service kiểu `ClusterIP`, và một pod nhận gần như toàn bộ traffic gRPC. Vì sao?
+5. Vì sao tạo client (channel) mới cho mỗi request đến là ý tưởng tồi?
+6. Khi nào bạn *không* nên chọn gRPC cho một API mới?
+
+<details><summary>Đáp án</summary>
+
+1. Lỗi gRPC thường đi dưới dạng HTTP 200 kèm `grpc-status` khác 0 trong trailers (Task 1). Phải đếm `grpc-status` (ví dụ từ metrics của interceptor), không phải `:status`.
+2. Không biết được. Deadline chỉ có nghĩa là client đã thôi chờ. Server có thể đã commit order ngay trước hoặc ngay sau đó, hoặc chưa hề. Retry mù quáng có thể tạo order trùng, nên hãy làm method idempotent (ví dụ request ID do client sinh ra, xem [Idempotency](../../distributed-systems/idempotency/vi.md)) trước khi retry.
+3. Client cũ và các message đã lưu vẫn dùng number đó với ý nghĩa cũ. Reader mới decode chúng vào field mới mà không báo lỗi gì, nên bạn nhận dữ liệu sai một cách âm thầm. Đó là lý do các number đã xoá phải được `reserved`.
+4. `ClusterIP` cân bằng tải ở L4: nó chọn pod theo từng **connection** TCP. Một gRPC client giữ một HTTP/2 connection sống lâu và multiplex mọi RPC lên đó, nên toàn bộ request của client đó dồn vào một pod. Dùng client-side LB với headless Service, hoặc L7 proxy hay service mesh (mục 7).
+5. Một channel phải làm name resolution, handshake TCP (và TLS), setup HTTP/2, và nó được thiết kế để sống lâu và dùng chung (mục 5.3). Tạo mới cho mỗi request làm tăng latency, tạo connection liên tục và bỏ phí multiplexing. Hãy tạo một lần lúc khởi động rồi dùng lại.
+6. Khi bên dùng là browser hoặc bên thứ ba (họ sẽ cần gRPC-Web cộng thêm proxy), khi bạn cần HTTP caching hoặc CDN, khi có một hop nào đó không hỗ trợ HTTP/2 end to end, hoặc khi công việc kiểu fire-and-forget mà queue hợp hơn (mục 10).
+
+</details>
+
 ## Tài liệu tham khảo
 
 - Spec gRPC over HTTP/2: https://github.com/grpc/grpc/blob/master/doc/PROTOCOL-HTTP2.md
