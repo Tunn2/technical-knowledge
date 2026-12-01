@@ -377,6 +377,374 @@ attacker:   billions of guesses/s   vs   a few guesses/s per core
   rate limiting & MFA (online-attack defense), the event loop (CPU-heavy work
   goes on the thread pool).
 
+## 12. Practice assignment
+
+Goal: see with your own eyes why fast unsalted hashes fail, what salt and
+cost actually buy you, then build a login flow that doesn't leak, doesn't
+block the event loop, and upgrades old hashes. Time: ~1–2 hours.
+
+Everything runs locally with Node.js. The wordlists are tiny and made up.
+Timings below were measured on one laptop (Node 22, `argon2` 0.45, `bcryptjs` 3.0).
+Yours will differ; look at the **ratios**, not the absolute numbers.
+
+### Setup
+
+```bash
+mkdir pw-lab && cd pw-lab && npm init -y && npm i argon2 bcryptjs
+```
+
+`argon2` is a native addon with prebuilt binaries; `bcryptjs` is pure JS
+with the same 72-byte limit as native `bcrypt`. Use `.mjs` files (top-level `await`).
+
+### Task 1 — Observe: unsalted SHA-256 falls to a lookup table (easy)
+
+`1-unsalted.mjs`:
+
+```js
+import { createHash } from "node:crypto";
+
+const sha256 = (s) => createHash("sha256").update(s).digest("hex");
+
+// Pretend this is your leaked `users` table
+const users = [
+  { email: "alice@example.com", password: "123456" },
+  { email: "bob@example.com",   password: "sunshine" },
+  { email: "carol@example.com", password: "123456" },
+  { email: "dave@example.com",  password: "x9#Lq!v2@Tz" },
+];
+const leaked = users.map((u) => ({ email: u.email, hash: sha256(u.password) }));
+console.table(leaked.map((u) => ({ email: u.email, hash: u.hash.slice(0, 16) + "…" })));
+
+// Attacker: build a lookup table ONCE from a tiny wordlist (real ones have billions of entries)
+const wordlist = ["password", "123456", "qwerty", "sunshine", "letmein", "iloveyou"];
+const table = new Map(wordlist.map((w) => [sha256(w), w]));
+
+for (const u of leaked) {
+  console.log(u.email.padEnd(20), "→", table.get(u.hash) ?? "(not cracked)");
+}
+```
+
+Before running: which rows will look identical, and which users get cracked?
+
+<details><summary>Expected result</summary>
+
+- Alice and Carol have the **same hash** (`8d969eef6ecad3c2…`). Anyone reading the dump knows they share a password without cracking anything.
+- Alice, Bob and Carol are cracked with a single `Map.get` each. One table works for every user, and for every other site that used plain `sha256`.
+- Dave survives only because his password isn't in the wordlist. That's the attacker's wordlist being small, not your storage being safe.
+
+</details>
+
+### Task 2 — Observe: salt stops the table, not the guessing (easy)
+
+`2-salt-and-speed.mjs`:
+
+```js
+import { createHash, randomBytes, scrypt } from "node:crypto";
+import { promisify } from "node:util";
+import argon2 from "argon2";
+
+const sha256 = (s) => createHash("sha256").update(s).digest("hex");
+const scryptAsync = promisify(scrypt);
+
+// --- Part A: salted SHA-256 ---
+const salted = (pw) => {
+  const salt = randomBytes(16).toString("hex");
+  return { salt, hash: sha256(salt + pw) };
+};
+const alice = salted("123456");
+const carol = salted("123456");
+console.log("alice:", alice.hash.slice(0, 16), " carol:", carol.hash.slice(0, 16));
+
+const wordlist = ["password", "123456", "qwerty", "sunshine", "letmein", "iloveyou"];
+const table = new Map(wordlist.map((w) => [sha256(w), w]));
+console.log("precomputed table hit for alice?", table.has(alice.hash));
+
+// Per-user attack: the salt is right there in the dump, so just include it
+const crack = (u) => wordlist.find((w) => sha256(u.salt + w) === u.hash);
+console.log("per-user attack on alice →", crack(alice));
+
+// --- Part B: how many guesses per second? ---
+async function rate(name, fn, ms = 2000) {
+  let n = 0;
+  const end = Date.now() + ms;
+  while (Date.now() < end) { await fn("guess" + n); n++; }
+  console.log(name.padEnd(34), Math.round(n / (ms / 1000)).toLocaleString("en-US"), "guesses/s");
+}
+const salt = randomBytes(16);
+await rate("sha256(salt+pw)", async (g) => sha256(salt.toString("hex") + g));
+await rate("scrypt N=2^17 r=8 p=1", (g) =>
+  scryptAsync(g, salt, 64, { N: 2 ** 17, r: 8, p: 1, maxmem: 256 * 1024 * 1024 }));
+await rate("argon2id m=19456 t=2 p=1", (g) =>
+  argon2.hash(g, { type: argon2.argon2id, memoryCost: 19456, timeCost: 2, parallelism: 1 }));
+```
+
+<details><summary>Expected result</summary>
+
+- Alice and Carol now have **different** hashes, and the precomputed table misses (`false`).
+- But the per-user attack still finds `123456` instantly. The salt is stored next to the hash, so the attacker just mixes it in. Salt forces "one user at a time", it doesn't make a guess expensive (section 4.3).
+- Part B on one laptop: SHA-256 ~2 million guesses/s **in single-threaded JS** (a GPU does billions), argon2id at the OWASP minimum ~85/s, scrypt at `N=2^17` ~5/s. That gap of 4–6 orders of magnitude is the whole point of section 4.4.
+
+</details>
+
+### Task 3 — Observe: tune the cost (easy)
+
+`3-cost.mjs`:
+
+```js
+import argon2 from "argon2";
+import bcrypt from "bcryptjs";
+
+async function time(label, fn) {
+  const t0 = performance.now();
+  const out = await fn();
+  console.log(label.padEnd(30), `${(performance.now() - t0).toFixed(0).padStart(5)} ms`, out.slice(0, 32));
+}
+
+for (const memoryCost of [19456, 65536]) {
+  for (const timeCost of [1, 2, 4]) {
+    await time(`argon2id m=${memoryCost} t=${timeCost}`, () =>
+      argon2.hash("hunter2", { type: argon2.argon2id, memoryCost, timeCost, parallelism: 1 }));
+  }
+}
+for (const cost of [10, 11, 12, 13]) {
+  await time(`bcrypt cost=${cost}`, () => bcrypt.hash("hunter2", cost));
+}
+```
+
+Predict: how does time grow with `t`, with `m`, and with bcrypt's `cost`?
+Where are the parameters stored?
+
+<details><summary>Expected result</summary>
+
+- Argon2id grows roughly **linearly** with `t` and with `m` (one laptop: ~7 → 11 → 22 ms at 19 MiB, ~27 → 47 → 94 ms at 64 MiB).
+- bcrypt **doubles** with each +1 of cost, because cost is log2 of the rounds (~58 → 107 → 218 → 400 ms).
+- The params are inside the output (`$argon2id$v=19$m=19456,t=2,p=1$…`, `$2b$12$…`). That's what makes later upgrades possible (section 4.5).
+- Pick the highest setting that keeps a login in the tens-to-hundreds of ms **on your production hardware**, not on your laptop.
+
+</details>
+
+### Task 4 — Break it: a login that leaks which emails exist (medium)
+
+`4-naive-login.mjs`:
+
+```js
+import argon2 from "argon2";
+
+const PARAMS = { type: argon2.argon2id, memoryCost: 19456, timeCost: 2, parallelism: 1 };
+const db = new Map(); // email -> password_hash
+db.set("alice@example.com", await argon2.hash("correct horse battery staple", PARAMS));
+
+// ❌ looks fine, but leaks which emails exist
+async function login(email, password) {
+  const hash = db.get(email);
+  if (!hash) return { status: 401, error: "Invalid email or password" };
+  const ok = await argon2.verify(hash, password);
+  return ok ? { status: 200 } : { status: 401, error: "Invalid email or password" };
+}
+
+async function avgMs(fn, n = 20) {
+  const t0 = performance.now();
+  for (let i = 0; i < n; i++) await fn();
+  return ((performance.now() - t0) / n).toFixed(2);
+}
+console.log("existing user, wrong pw :", await avgMs(() => login("alice@example.com", "nope")), "ms");
+console.log("unknown user            :", await avgMs(() => login("mallory@example.com", "nope")), "ms");
+console.log(await login("alice@example.com", "nope"), await login("mallory@example.com", "nope"));
+```
+
+The error messages are identical. Is that enough?
+
+<details><summary>Expected result</summary>
+
+- Both responses are the same `401` body, but the timings aren't: ~11 ms for an existing email versus ~0 ms for an unknown one.
+- An attacker can enumerate registered emails just by timing `/login`, and then target exactly those accounts with credential stuffing. Slow hashing made this leak *bigger*, because the gap is now the full cost of one hash.
+
+</details>
+
+### Task 5 — Fix it: signup / login / rehash with argon2id (medium)
+
+Write `5-auth.mjs` with `signup(email, password)` and `login(email, password)` that:
+
+1. hashes with argon2id at `m=19456, t=2, p=1`;
+2. takes about the same time for "unknown user" and "wrong password";
+3. after you change the params to `m=65536, t=3`, upgrades Alice's stored
+   hash on her next **successful** login, and only once.
+
+Print the stored string before and after, and time both failure cases the same way as Task 4.
+
+<details><summary>Solution</summary>
+
+```js
+import argon2 from "argon2";
+import { randomBytes } from "node:crypto";
+
+const OLD_PARAMS = { type: argon2.argon2id, memoryCost: 19456, timeCost: 2, parallelism: 1 };
+let CURRENT_PARAMS = OLD_PARAMS;
+
+const db = new Map(); // email -> password_hash
+const DUMMY_HASH = await argon2.hash(randomBytes(16).toString("hex"), CURRENT_PARAMS);
+
+async function signup(email, password) {
+  db.set(email, await argon2.hash(password, CURRENT_PARAMS));
+}
+
+async function login(email, password) {
+  const stored = db.get(email);
+  const ok = await argon2.verify(stored ?? DUMMY_HASH, password); // always pay the hash cost
+  if (!stored || !ok) return { status: 401, error: "Invalid email or password" };
+
+  if (argon2.needsRehash(stored, CURRENT_PARAMS)) {
+    db.set(email, await argon2.hash(password, CURRENT_PARAMS));
+    console.log("  ↻ rehashed", email);
+  }
+  return { status: 200 };
+}
+
+// paste avgMs() from Task 4 here
+
+await signup("alice@example.com", "correct horse battery staple");
+console.log("stored:", db.get("alice@example.com"));
+console.log(await login("alice@example.com", "correct horse battery staple")); // 200
+console.log("existing user, wrong pw :", await avgMs(() => login("alice@example.com", "nope")), "ms");
+console.log("unknown user            :", await avgMs(() => login("mallory@example.com", "nope")), "ms");
+
+// Security team raises the bar
+CURRENT_PARAMS = { ...OLD_PARAMS, memoryCost: 65536, timeCost: 3 };
+console.log("after param bump, login:");
+console.log(await login("alice@example.com", "correct horse battery staple"));
+console.log("stored:", db.get("alice@example.com"));
+console.log(await login("alice@example.com", "correct horse battery staple")); // no rehash this time
+```
+
+What you should see:
+
+- The stored string starts with `$argon2id$v=19$m=19456,t=2,p=1$`. There's no separate salt anywhere.
+- Both failure cases take about the same time (~11 ms each on one laptop).
+- After the bump, the first successful login prints `↻ rehashed`, and the stored string now starts with `$argon2id$v=19$m=65536,t=3,p=1$`. The second login doesn't rehash.
+
+Notes:
+
+- You can only rehash at login, because that's the only moment you have the plaintext.
+- `needsRehash` compares against **its own defaults** (`t=3, m=65536, p=4` in `argon2` 0.45) if you don't pass options. Always pass your current params.
+- `argon2.verify` does the constant-time comparison for you. Never compare two hash strings with `===`.
+
+</details>
+
+### Task 6 — Break & fix: hashing on the event loop (medium)
+
+`6-event-loop.mjs` simulates 20 logins while a 10 ms "health check" timer runs:
+
+```js
+import { scrypt, scryptSync, randomBytes } from "node:crypto";
+import { promisify } from "node:util";
+
+const scryptAsync = promisify(scrypt);
+const OPTS = { N: 2 ** 14, r: 8, p: 1 }; // ~16 MiB, fits the default maxmem
+const salt = randomBytes(16);
+
+// A "health check" that should fire every 10 ms
+function watchLag() {
+  let last = performance.now(), worst = 0;
+  const t = setInterval(() => {
+    const now = performance.now();
+    worst = Math.max(worst, now - last - 10);
+    last = now;
+  }, 10);
+  return () => { clearInterval(t); return worst.toFixed(0); };
+}
+
+const mode = process.argv[2] ?? "sync";
+const stop = watchLag();
+const t0 = performance.now();
+if (mode === "sync") {
+  for (let i = 0; i < 20; i++) scryptSync("pw" + i, salt, 64, OPTS);         // ❌ main thread
+} else {
+  await Promise.all(Array.from({ length: 20 }, (_, i) => scryptAsync("pw" + i, salt, 64, OPTS))); // ✅ thread pool
+}
+await new Promise((r) => setTimeout(r, 20)); // let the interval tick once more
+console.log(`${mode}: total ${(performance.now() - t0).toFixed(0)} ms, worst event-loop lag ${stop()} ms`);
+```
+
+Run:
+
+```bash
+node 6-event-loop.mjs sync
+node 6-event-loop.mjs async
+UV_THREADPOOL_SIZE=1 node 6-event-loop.mjs async
+UV_THREADPOOL_SIZE=8 node 6-event-loop.mjs async
+```
+
+<details><summary>Expected result</summary>
+
+One laptop:
+
+| Run | Total | Worst lag |
+|---|---|---|
+| `sync` | ~460 ms | ~425 ms (the timer never got to run) |
+| `async` (default 4 threads) | ~150 ms | ~1 ms |
+| `async`, pool size 1 | ~460 ms | ~2 ms |
+| `async`, pool size 8 | ~100 ms | ~2 ms |
+
+- `scryptSync` freezes the whole process. Every other request, timer and health check waits (see [Event Loop](../../runtime/event-loop/en.md)).
+- The async version keeps the loop free. Throughput is limited by the **libuv thread pool** size, which is why heavy login traffic is a capacity problem (section 7).
+- Pool size 1 is as slow as sync in total but still doesn't block the loop. "Not blocking" and "fast" are different things.
+
+</details>
+
+### Task 7 — Stretch: bcrypt's 72 bytes and `timingSafeEqual` (hard)
+
+`7-bcrypt-72.mjs`:
+
+```js
+import bcrypt from "bcryptjs";
+
+const base = "a".repeat(72);
+const hash = await bcrypt.hash(base + "-my-real-secret-suffix", 10);
+console.log("verify with a different tail:", await bcrypt.compare(base + "-totally-different", hash));
+console.log("verify with only 72 bytes   :", await bcrypt.compare(base, hash));
+
+// Multi-byte UTF-8: count bytes, not characters
+const vi = "mật khẩu của tôi là một câu tiếng Việt khá dài nhưng vẫn dễ nhớ";
+console.log("chars:", vi.length, "bytes:", Buffer.byteLength(vi, "utf8"), "truncates?", bcrypt.truncates(vi));
+```
+
+Then, in a REPL, try `crypto.timingSafeEqual` on equal, different, and
+different-length buffers.
+
+1. Why do both `compare` calls return what they return?
+2. Do the same experiment with `argon2.hash` / `argon2.verify`. What changes?
+3. What happens when you pass `timingSafeEqual` buffers of different lengths, and what does that mean for the hand-written `verify()` in section 6.2?
+4. If you're stuck with bcrypt, how do you protect long passwords?
+
+<details><summary>Expected result</summary>
+
+1. Both print `true`. bcrypt only uses the first 72 bytes, so everything after `"a".repeat(72)` is ignored. The Vietnamese sentence is 63 characters but **87 bytes** in UTF-8, so `truncates()` is `true` even though it "looks" shorter than 72.
+2. With argon2 the different-tail verify returns `false`. It uses the whole input.
+3. Equal → `true`, different → `false`, different lengths → it **throws** `RangeError` (`ERR_CRYPTO_TIMING_SAFE_EQUAL_LENGTH`). In section 6.2 the length comes from the stored hash (`expected.length`), so lengths always match. If you compare user-supplied values (e.g. an API token), check the length first or compare fixed-length digests.
+4. Best: move to argon2id (with rehash on login); or reject passwords where `bcrypt.truncates()` is true. Pre-hashing before bcrypt is possible but has known pitfalls (see the OWASP cheat sheet), so don't improvise it.
+
+</details>
+
+### Check your understanding
+
+1. Salt is public and stored right next to the hash. Then what exactly does it protect against?
+2. Why is a fast `sha256(token)` fine for a 256-bit random API key, but not for a password?
+3. You bump Argon2 params in a deploy. Why can't you rehash every user right away with a migration script? What do you do about accounts that never log in again?
+4. In Task 5, `DUMMY_HASH` was created with the *old* params. What happens to the timing difference after you bump `CURRENT_PARAMS`, and how would you fix it?
+5. Your login endpoint now takes ~50 ms of CPU per request. What new risk did that create, and what's the defense?
+6. When would you *not* pick Argon2id?
+
+<details><summary>Answers</summary>
+
+1. Against **precomputation and batch cracking**: one rainbow table no longer works for everyone, identical passwords no longer look identical, and each guess only tests one user. It does nothing to slow a single guess. That's the work factor's job.
+2. A random 256-bit key has no dictionary and no human patterns, so even billions of guesses per second never get close. Passwords are low-entropy and appear in wordlists, so each guess has to be made expensive.
+3. You don't have the plaintext. Only the user's next successful login gives it to you. For dormant accounts, either wrap the old hash (`argon2id(old_hash)`, section 7) or expire them and force a reset.
+4. Unknown-user requests verify against the cheaper old params (~11 ms) while upgraded users cost noticeably more, so the timing leak returns. Recompute `DUMMY_HASH` whenever the params change (for example, derive it from `CURRENT_PARAMS` at startup).
+5. CPU exhaustion: a flood of `/login` requests saturates the thread pool and real users time out. Defend with rate limiting per IP and per account, input length limits, and capacity planning (or a separate auth service).
+6. When you must be FIPS-140 compliant (use PBKDF2 with OWASP's iteration count), when the platform has no maintained Argon2 library (use scrypt, then bcrypt), or when you shouldn't be storing passwords at all and an identity provider can do it for you.
+
+</details>
+
 ## References
 
 - OWASP Password Storage Cheat Sheet: https://cheatsheetseries.owasp.org/cheatsheets/Password_Storage_Cheat_Sheet.html
