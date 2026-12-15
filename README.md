@@ -4,6 +4,7 @@ Personal technical knowledge base.
 
 ## Networking
 
+- HTTP — [EN](networking/http/en.md) · [VI](networking/http/vi.md) — stateless request/response: semantics (methods, status codes, headers) vs wire format (HTTP/1.1 text, HTTP/2 frames, HTTP/3 over QUIC)
 - gRPC — [EN](networking/grpc/en.md) · [VI](networking/grpc/vi.md) — RPC framework: `.proto` contracts, Protobuf payloads, HTTP/2 transport
 
 ## Backend

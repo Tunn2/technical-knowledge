@@ -7,7 +7,7 @@
 
 Related topics:
 [gRPC](../../networking/grpc/en.md) ·
-REST (`../rest/`, planned) · HTTP (`../../networking/http/`, planned) ·
+REST (`../rest/`, planned) · [HTTP](../../networking/http/en.md) ·
 Serialization (`../serialization/`, planned) ·
 N+1 query problem (`../../database/n-plus-one/`, planned) ·
 WebSockets (`../../networking/websockets/`, planned)

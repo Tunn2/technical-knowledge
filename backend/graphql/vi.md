@@ -7,7 +7,7 @@
 
 Chủ đề liên quan:
 [gRPC](../../networking/grpc/vi.md) ·
-REST (`../rest/`, sẽ viết) · HTTP (`../../networking/http/`, sẽ viết) ·
+REST (`../rest/`, sẽ viết) · [HTTP](../../networking/http/vi.md) ·
 Serialization (`../serialization/`, sẽ viết) ·
 N+1 query problem (`../../database/n-plus-one/`, sẽ viết) ·
 WebSockets (`../../networking/websockets/`, sẽ viết)
